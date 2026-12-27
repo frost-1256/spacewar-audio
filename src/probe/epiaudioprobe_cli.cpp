@@ -12,6 +12,7 @@
 #include <cstring>
 #include <memory>
 #include "epi_audio_probe_ioctl.h"
+#include "epi_wav.hxx"
 
 namespace {
 
@@ -36,6 +37,13 @@ const char* I2cStatusName(INT32 code)
     return code <= 0 && code > -static_cast<INT32>(ARRAYSIZE(names)) ? names[-code] : "?";
 }
 
+const char* LpassStatusName(INT32 code)
+{
+    static const char* const names[] = {"Ok", "Blocked", "BadVersion", "InUse", "VerifyFailed", "LinkTimeout", "FifoTimeout",
+                                        "NoResponse", "NotEnumerated", "BankTimeout", "BusError", "WrongChip", "InvalidParameter"};
+    return code <= 0 && code > -static_cast<INT32>(ARRAYSIZE(names)) ? names[-code] : "?";
+}
+
 const char* NtStatusName(INT32 code)
 {
     switch (static_cast<UINT32>(code)) {
@@ -43,7 +51,12 @@ const char* NtStatusName(INT32 code)
     case 0x80000011: return "STATUS_DEVICE_BUSY";
     case 0xC0000001: return "STATUS_UNSUCCESSFUL";
     case 0xC000000D: return "STATUS_INVALID_PARAMETER";
+    case 0xC0000004: return "STATUS_INFO_LENGTH_MISMATCH";
     case 0xC0000022: return "STATUS_ACCESS_DENIED";
+    case 0xC000003A: return "STATUS_OBJECT_PATH_NOT_FOUND";
+    case 0xC000003E: return "STATUS_DATA_ERROR";
+    case 0xC0000043: return "STATUS_SHARING_VIOLATION";
+    case 0xC000009E: return "STATUS_DEVICE_POWER_FAILURE";
     case 0xC000000E: return "STATUS_NO_SUCH_DEVICE";
     case 0xC0000034: return "STATUS_OBJECT_NAME_NOT_FOUND";
     case 0xC0000059: return "STATUS_REVISION_MISMATCH";
@@ -70,8 +83,11 @@ const char* OpcodeName(UINT32 opcode)
     case 0x0001292D: return "AVCS_CMDRSP_GET_FWK_VERSION";
     case 0x000100E5: return "AFE_PORT_CMD_DEVICE_START";
     case 0x000100E6: return "AFE_PORT_CMD_DEVICE_STOP";
-    case 0x000100EF: return "AFE_PORT_CMD_SET_PARAM_V2 (I2S config)";
+    case 0x000100EF: return "AFE_PORT_CMD_SET_PARAM_V2 (port config)";
     case 0x000100F3: return "AFE_SVC_CMD_SET_PARAM (clock)";
+    case 0x000100F4: return "AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE";
+    case 0x000100F5: return "AFE_CMDRSP_REMOTE_LPASS_CORE_HW_VOTE";
+    case 0x000100F6: return "AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE";
     case 0x00010325: return "ADM_CMD_MATRIX_MAP_ROUTINGS_V5";
     case 0x00010326: return "ADM_CMD_DEVICE_OPEN_V5";
     case 0x00010327: return "ADM_CMD_DEVICE_CLOSE_V5";
@@ -79,14 +95,18 @@ const char* OpcodeName(UINT32 opcode)
     case 0x0001036A: return "ADM_CMD_DEVICE_OPEN_V8";
     case 0x0001036B: return "ADM_CMDRSP_DEVICE_OPEN_V8";
     case 0x00010BCD: return "ASM_STREAM_CMD_CLOSE";
+    case 0x00010C10: return "ASM_STREAM_CMD_SET_ENCDEC_PARAM";
     case 0x00010D92: return "ASM_CMD_SHARED_MEM_MAP_REGIONS";
     case 0x00010D93: return "ASM_CMDRSP_SHARED_MEM_MAP_REGIONS";
     case 0x00010D94: return "ASM_CMD_SHARED_MEM_UNMAP_REGIONS";
     case 0x00010D98: return "ASM_DATA_CMD_MEDIA_FMT_UPDATE_V2";
     case 0x00010D99: return "ASM_DATA_EVENT_WRITE_DONE_V2";
+    case 0x00010D9A: return "ASM_DATA_EVENT_READ_DONE_V2";
     case 0x00010DAA: return "ASM_SESSION_CMD_RUN_V2";
     case 0x00010DAB: return "ASM_DATA_CMD_WRITE_V2";
+    case 0x00010DAC: return "ASM_DATA_CMD_READ_V2";
     case 0x00010DB3: return "ASM_STREAM_CMD_OPEN_WRITE_V3";
+    case 0x00010DB4: return "ASM_STREAM_CMD_OPEN_READ_V3";
     default: return "";
     }
 }
@@ -383,6 +403,237 @@ void Print(const EPIAP_TONE_RESULT& r)
     PrintSmmu("after", r.SmmuAfter);
 }
 
+void PrintLpassStep(const char* label, const EPIAP_STEP& s) { PrintStep(label, s, LpassStatusName); }
+
+void Print(const EPIAP_MIC_POWER_RESULT& r)
+{
+    static const char* const names[2] = {"L17 (codec buck, headphones only)", "L18 (codec 1.8 V, needed)"};
+    static const char* const states[3] = {"UNKNOWN", "OFF", "ON"};
+    std::printf("[GPIO83] codec reset, low = reset\n");
+    PrintStep("map (read only)", r.MapPin, NtStatusName, true);
+    if (r.MapPin.Ran && r.MapPin.Code == 0)
+        std::printf("  CTL %08X  IO %08X: output %s, latch %s, pin %s\n", r.ResetPin.Ctl, r.ResetPin.Io,
+                    r.ResetPin.Ctl & 0x200 ? "enabled" : "disabled", r.ResetPin.Io & 2 ? "high" : "low", r.ResetPin.Io & 1 ? "HIGH" : "LOW");
+    std::printf("[PM7325] SPMI slave 1, read only\n");
+    PrintStep("open SPMI", r.OpenSpmi, NtStatusName, true);
+    for (UINT32 i = 0; i < 2; ++i) {
+        const EPIAP_RAIL& a = r.Rail[i];
+        std::printf("  %s, page 0x%04X: %s\n", names[i], a.Page, a.State < 3 ? states[a.State] : "?");
+        PrintStep("  read", a.Read, NtStatusName, true);
+        if (!a.Read.Ran || a.Read.Code) continue;
+        std::printf("    type 0x%02X subtype 0x%02X", a.Type, a.Subtype);
+        if (a.Type == 4) std::printf(", STATUS1 0x%02X, VSET %u mV, EN_CTL 0x%02X\n", a.Status1, a.Millivolts, a.EnCtl);
+        else std::printf(": not an LDO page, ignored\n");
+    }
+    if (r.Rail[1].State == EPIAP_RAIL_UNKNOWN)
+        std::printf("  NOTE: the state of L18 is unknown. That is not \"off\": go on with micvote, but keep it in mind.\n");
+    if (r.Rail[1].State == EPIAP_RAIL_OFF) std::printf("  STOP: the codec has no power. Do not go on.\n");
+}
+
+void PrintVotes(const EPIAP_MIC_VOTES& v)
+{
+    std::printf("[LPASS votes and clocks]\n");
+    PrintAprStep("version query", v.Query);
+    std::printf("  framework %u.%u, ASM %u, ADM %u (2 and 4 required)\n", v.Major, v.Minor, v.AsmVersion, v.AdmVersion);
+    PrintAprStep("vote block 3 (macro)", v.VoteMacro);
+    PrintAprStep("vote block 4 (dcodec)", v.VoteDcodec);
+    std::printf("  handles 0x%08X, 0x%08X\n", v.HandleMacro, v.HandleDcodec);
+    PrintAprStep("clock 0x30C on", v.Mclk);
+    PrintAprStep("clock 0x30D on", v.Npl);
+    PrintAprStep("clock 0x30D off", v.NplOff);
+    PrintAprStep("clock 0x30C off", v.MclkOff);
+    PrintAprStep("release block 4", v.DevoteDcodec);
+    PrintAprStep("release block 3", v.DevoteMacro);
+    std::printf("  held for %.1f ms\n", v.HeldUs / 1000.0);
+    if (v.VotesLeft)
+        std::printf("  WARNING: the ADSP may still hold%s%s; only a restart of the ADSP or the phone clears that\n",
+                    v.VotesLeft & EPIAP_VOTE_MACRO ? " block 3" : "", v.VotesLeft & EPIAP_VOTE_DCODEC ? " block 4" : "");
+}
+
+void PrintLog(const EPIAP_MIC_LOG& l)
+{
+    std::printf("[LOG] %%SystemRoot%%\\Temp\\EpiAudioProbe.log: %u lines, 0x%08X %s\n", l.Lines, static_cast<UINT32>(l.Status),
+                NtStatusName(l.Status));
+}
+
+void Print(const EPIAP_MIC_VOTE_RESULT& r)
+{
+    PrintGlink(r.Glink);
+    PrintVotes(r.Votes);
+}
+
+void Print(const EPIAP_MIC_REGS_RESULT& r)
+{
+    static const char* const names[EPIAP_MIC_REG_COUNT] = {
+        "VA version 0", "VA version 1", "LPI pin 0", "LPI pin 1", "LPI pin 2", "LPI pin 14", "LPI slew",
+        "TX main clock", "TX frame sync", "TX SoundWire", "TX clock rate", "TX DEC1 control", "TX DEC1 config", "TX DEC1 gate"};
+    PrintGlink(r.Glink);
+    PrintVotes(r.Votes);
+    PrintLog(r.Log);
+    std::printf("[LPASS registers]\n");
+    PrintStep("map (read only)", r.Map, NtStatusName, true);
+    PrintLpassStep("read", r.Read);
+    for (UINT32 i = 0; i < EPIAP_MIC_REG_COUNT; ++i) {
+        const EPIAP_MIC_REG& a = r.Regs[i];
+        if (!a.Read) std::printf("  0x%08X  --------  %-16s (not reached)\n", a.Address, names[i]);
+        else if (!a.Mask) std::printf("  0x%08X  %08X  %-16s (any value)\n", a.Address, a.Value, names[i]);
+        else std::printf("  0x%08X  %08X  %-16s expected %08X in %08X: %s\n", a.Address, a.Value, names[i], a.Expected, a.Mask,
+                         (r.Unexpected >> i) & 1 ? "DIFFERENT" : "ok");
+    }
+    if (r.Unexpected && r.Header.Overall == 0)
+        std::printf("  NOTE: compare the different values with the specification before micswr\n");
+}
+
+void PrintMicHw(const EPIAP_MIC_HW& h, UINT32 flags)
+{
+    std::printf("[LPASS, SoundWire, WCD938x] command FIFO of CPU%u\n", flags & EPIAP_MIC_FIFO_CPU0 ? 0 : 1);
+    PrintStep("map registers", h.MapRegs, NtStatusName, true);
+    PrintLpassStep("Bolero version", h.Version);
+    if (h.Version.Ran) std::printf("  VA macro ID %02X %02X (expected 01 0F)\n", h.VaId0, h.VaId1);
+    PrintLpassStep("LPI pins", h.Pins);
+    PrintLpassStep("macro clocks", h.Clocks);
+    PrintLpassStep("SoundWire version", h.Identify);
+    if (h.Identify.Ran) std::printf("  version %08X (expected 01060000), parameters %08X\n", h.SwrVersion, h.SwrParams);
+    PrintStep("map GPIO83", h.MapReset, NtStatusName, true);
+    PrintLpassStep("codec reset low", h.ResetLow);
+    PrintLpassStep("clock gating off", h.Gate);
+    PrintLpassStep("SoundWire start", h.SwrStart);
+    PrintLpassStep("codec reset high", h.ResetHigh);
+    PrintLpassStep("enumerate codec", h.Enumerate);
+    if (h.Enumerate.Ran) {
+        std::printf("  link status %08X, slave status %08X, codec at device %u%s\n", h.SwrLink, h.SwrSlaves, h.Device,
+                    h.Device ? "" : " (not found)");
+        for (UINT32 i = 0; i < 6; ++i)
+            if (h.SwrIdLow[i] || h.SwrIdHigh[i])
+                std::printf("    device %u: ID %08X %08X%s\n", i + 1, h.SwrIdHigh[i], h.SwrIdLow[i], h.Device == i + 1 ? "  <-- WCD938x TX" : "");
+    }
+    if (h.ReadId.Ran || h.PortsOff.Ran) {
+        PrintLpassStep("codec ID", h.ReadId);
+        const UINT32 variant = (h.Id[4] >> 1) & 0xF;
+        std::printf("  0x3401..0x3404 = %02X %02X %02X %02X, 0x34B0 = %02X (%s); %u reads, %u differ\n", h.Id[0], h.Id[1], h.Id[2], h.Id[3],
+                    h.Id[4], variant == 0 ? "WCD9380" : variant == 5 ? "WCD9385" : "unknown variant", h.IdReads, h.IdMismatches);
+        PrintLpassStep("codec setup", h.CodecInit);
+        PrintLpassStep("microphone bias", h.Bias);
+        std::printf("  0x3022 (BIAS1) = %02X, 0x3025 (BIAS3) = %02X, 0x3026 (BIAS4) = %02X; 63 = on, 2.75 V\n", h.Bias1, h.Bias3, h.Bias4);
+    }
+    if (h.PathRegsRead) {
+        static constexpr UINT32 regs[] = EPIAP_MIC_PATH_REG_LIST;
+        std::printf("  codec while recording:");
+        for (UINT32 i = 0; i < h.PathRegsRead && i < EPIAP_MIC_PATH_REGS; ++i)
+            std::printf("%s%04X=%02X", i && i % 8 == 0 ? "\n                         " : " ", regs[i], h.PathRegs[i]);
+        std::printf("\n");
+    }
+    if (h.Converters.Ran) {
+        PrintLpassStep("converters", h.Converters);
+        PrintLpassStep("decimators", h.Decimators);
+        PrintLpassStep("SoundWire ports", h.Ports);
+        PrintLpassStep("unmute", h.Unmute);
+        PrintLpassStep("high-pass to 4 Hz", h.HighPass);
+        PrintLpassStep("bus errors", h.BusCheck);
+        PrintLpassStep("ports off", h.PortsOff);
+    }
+    if (h.AnalogOff.Ran) PrintLpassStep("codec off", h.AnalogOff);
+    PrintLpassStep("codec reset held", h.ResetHeld);
+    PrintLpassStep("LPASS registers back", h.LpassOff);
+    std::printf("  SoundWire: %u commands, %u read retries, interrupt status %08X\n", h.SwrCommands, h.SwrReadRetries, h.SwrInterrupts);
+    if (!h.MapReset.Ran) return;
+    const bool restored = h.ResetBefore.Ctl == h.ResetAfter.Ctl && ((h.ResetBefore.Io ^ h.ResetAfter.Io) & ~1u) == 0;
+    std::printf("  GPIO83 CTL/IO before %08X/%08X, active %08X/%08X, after %08X/%08X, restored: %s\n", h.ResetBefore.Ctl, h.ResetBefore.Io,
+                h.ResetActive.Ctl, h.ResetActive.Io, h.ResetAfter.Ctl, h.ResetAfter.Io, restored ? "YES" : "NO");
+}
+
+void Print(const EPIAP_MIC_BUS_RESULT& r)
+{
+    PrintGlink(r.Glink);
+    PrintVotes(r.Votes);
+    PrintLog(r.Log);
+    PrintMicHw(r.Hw, r.Flags);
+}
+
+void Print(const EPIAP_MIC_RECORD_RESULT& r)
+{
+    if (r.Channels == 2) std::printf("[RECORD] stereo: left AMIC%u, right AMIC%u", r.Input[0], r.Input[1]);
+    else std::printf("[RECORD] mono: AMIC%u", r.Input[0]);
+    std::printf(", %u ms, converter gain %u (%.1f dB)\n", r.DurationMs, r.Gain, r.Gain * 1.5);
+    PrintSmmu("before", r.SmmuBefore);
+    if (!r.SmmuBefore.SafeToMap) {
+        std::printf("  refused: nothing was sent to the ADSP and no register was touched\n");
+        return;
+    }
+    PrintStep("allocate buffer", r.Alloc, NtStatusName, true);
+    std::printf("  PA 0x%llX, %u bytes, ADSP address 0x%llX%s\n", r.BufferPa, r.BufferBytes, r.DspAddress,
+                r.BufferKept ? "  <-- NOT freed, the ADSP may still use it" : "");
+    PrintGlink(r.Glink);
+    PrintVotes(r.Votes);
+    PrintLog(r.Log);
+    PrintMicHw(r.Hw, r.Flags);
+    std::printf("[AFE/ASM/ADM] port 0xB037, session 2, 48 kHz, S16_LE, %u ch\n", r.Channels);
+    PrintAprStep("port config", r.PortConfig);
+    PrintAprStep("port start", r.PortStart);
+    PrintAprStep("open read V3", r.AsmOpen);
+    PrintAprStep("PCM encoder V5", r.AsmEncoder);
+    PrintSmmu("before the map command", r.SmmuAtMap);
+    PrintAprStep("map buffer", r.AsmMap);
+    PrintSmmu("after the map command", r.SmmuMapped);
+    PrintAprStep("ADM open V5", r.AdmOpenV5);
+    PrintAprStep("ADM open V8", r.AdmOpenV8);
+    PrintAprStep("ADM matrix map", r.AdmMatrix);
+    PrintAprStep("run", r.AsmRun);
+    std::printf("  map handle 0x%08X, COPP %u\n", r.MapHandle, r.CoppId);
+    PrintStep("stream", r.Stream, NtStatusName, true);
+    PrintSmmu("after the first ADSP write", r.SmmuFirstWrite);
+    PrintAprStep("close stream", r.AsmClose);
+    PrintAprStep("unmap buffer", r.AsmUnmap);
+    PrintAprStep("ADM close", r.AdmClose);
+    PrintAprStep("port stop", r.PortStop);
+    PrintSmmu("after", r.SmmuAfter);
+    if (!r.Stream.Ran) return;
+    std::printf("  periods of %u frames: %u queued, %u done, %u before the recording, %u short, %u errors (last status 0x%08X)\n",
+                r.PeriodFrames, r.PeriodsQueued, r.PeriodsDone, r.PeriodsSkipped, r.PeriodsShort, r.ReadErrors, r.LastReadStatus);
+    std::printf("  READ_DONE: first after %.1f ms, then every %.1f to %.1f ms (10.0 expected), %u time stamp jumps, stream %.1f ms\n",
+                r.FirstDoneUs / 1000.0, r.ShortestGapUs / 1000.0, r.LongestGapUs / 1000.0, r.TimeJumps, r.StreamUs / 1000.0);
+    std::printf("  => fill pattern: %s (%u periods untouched, %u with damage behind the end, guard pages %s)\n",
+                !r.PeriodsDone ? "NOT TESTED" : r.Untouched || r.SlackDamaged || r.GuardDamaged ? "FAILED" : "OK, the ADSP writes reach the buffer",
+                r.Untouched, r.SlackDamaged, r.GuardDamaged ? "CHANGED" : "intact");
+}
+
+void PrintLevels(const INT16* pcm, UINT32 frames, UINT32 channels, const UINT32 (&input)[2])
+{
+    std::printf("[LEVELS] %u frames, %.1f ms\n", frames, frames / 48.0);
+    for (UINT32 c = 0; c < channels; ++c) {
+        const epi::audio::PcmLevels l = epi::audio::MeasurePcm(pcm, frames, channels, c);
+        std::printf("  AMIC%u peak %5d (%.1f dBFS), RMS %.1f (%.1f dBFS), DC %.1f, zero samples %u (%.1f %%), clipped %u%s\n",
+                    input[c], l.Peak, epi::audio::PcmDb(l.Peak), l.Rms, epi::audio::PcmDb(l.Rms), l.Dc, l.Zeros,
+                    100.0 * l.Zeros / frames, l.Clipped, l.Zeros == frames ? "  <-- DIGITAL SILENCE" : "");
+    }
+}
+
+bool WriteWav(const char* path, const INT16* pcm, UINT32 bytes, UINT32 channels)
+{
+    UINT8 header[epi::audio::kWavHeaderBytes];
+    epi::audio::WavHeader(header, EPIAP_MIC_RATE, static_cast<UINT16>(channels), bytes);
+    std::FILE* file = std::fopen(path, "wb");
+    if (!file) {
+        std::printf("cannot create %s\n", path);
+        return false;
+    }
+    bool ok = std::fwrite(header, 1, sizeof(header), file) == sizeof(header) && std::fwrite(pcm, 1, bytes, file) == bytes;
+    ok = std::fclose(file) == 0 && ok;
+    std::printf(ok ? "wrote %s, %u bytes\n" : "writing %s failed (%u bytes)\n", path, bytes + static_cast<UINT32>(sizeof(header)));
+    return ok;
+}
+
+bool Finish(const char* title, const EPIAP_HEADER& h)
+{
+    std::printf("RESULT %s: 0x%08X %s (%.1f ms)\n", title, static_cast<UINT32>(h.Overall), NtStatusName(h.Overall),
+                h.ElapsedUs / 1000.0);
+    if (h.Pinned)
+        std::printf("WARNING: GLINK has not confirmed the channel close. The driver refuses to stop until it does;\n"
+                    "         run \"epiaudioprobe.exe adsp\" to try again before \"sc stop\".\n");
+    std::fflush(stdout);
+    return h.Overall == 0;
+}
+
 template <class Result>
 bool Run(HANDLE device, const char* title, DWORD code, const void* input = nullptr, DWORD inputBytes = 0)
 {
@@ -401,19 +652,79 @@ bool Run(HANDLE device, const char* title, DWORD code, const void* input = nullp
         return false;
     }
     Print(*result);
-    std::printf("RESULT %s: 0x%08X %s (%.1f ms)\n", title, static_cast<UINT32>(h.Overall), NtStatusName(h.Overall),
-                h.ElapsedUs / 1000.0);
-    if (h.Pinned)
-        std::printf("WARNING: GLINK has not confirmed the channel close. The driver refuses to stop until it does;\n"
-                    "         run \"epiaudioprobe.exe adsp\" to try again before \"sc stop\".\n");
+    return Finish(title, h);
+}
+
+// The samples follow the result structure, so this cannot use Run(). levels: of the first
+// channel, may be nullptr.
+bool Record(HANDLE device, const EPIAP_MIC_RECORD_INPUT& input, const char* path, epi::audio::PcmLevels* levels = nullptr)
+{
+    std::printf("\n===== REC =====\n");
     std::fflush(stdout);
-    return h.Overall == 0;
+    const DWORD size = sizeof(EPIAP_MIC_RECORD_RESULT) + EPIAP_MIC_PCM_BYTES(input.DurationMs, input.Channels);
+    const auto buffer = std::make_unique<UINT64[]>(size / sizeof(UINT64) + 1);
+    const auto* r = reinterpret_cast<const EPIAP_MIC_RECORD_RESULT*>(buffer.get());
+    EPIAP_MIC_RECORD_INPUT in = input;
+    DWORD bytes = 0;
+    if (!DeviceIoControl(device, IOCTL_EPIAUDIO_MIC_RECORD, &in, sizeof(in), buffer.get(), size, &bytes, nullptr)) {
+        std::printf("DeviceIoControl failed: error %lu\n", GetLastError());
+        return false;
+    }
+    if (bytes < sizeof(*r) || r->Header.Magic != EPIAP_MAGIC || r->Header.Version != EPIAP_VERSION || r->Header.Size != bytes ||
+        r->PcmOffset != sizeof(*r) || r->PcmBytes != bytes - sizeof(*r) || r->Channels != input.Channels) {
+        std::printf("driver and program do not match: %lu bytes, version %u\n", bytes, r->Header.Version);
+        return false;
+    }
+    Print(*r);
+    bool saved = false;
+    if (r->PcmBytes) {
+        const auto* pcm = reinterpret_cast<const INT16*>(r + 1);
+        const UINT32 frames = r->PcmBytes / (2 * r->Channels);
+        PrintLevels(pcm, frames, r->Channels, r->Input);
+        if (levels) *levels = epi::audio::MeasurePcm(pcm, frames, r->Channels, 0);
+        saved = WriteWav(path, pcm, r->PcmBytes, r->Channels);
+    }
+    else std::printf("no samples, no file written\n");
+    return Finish("REC", r->Header) && saved;
+}
+
+// Each microphone alone, same gain and duration.
+bool ScanMics(HANDLE device, const EPIAP_MIC_RECORD_INPUT& input)
+{
+    constexpr UINT32 amics[] = {1, 3, 5};
+    epi::audio::PcmLevels levels[3] = {};
+    bool done[3] = {};
+    bool ok = true;
+    for (UINT32 i = 0; i < 3; ++i) {
+        char path[] = "amic0.wav";
+        path[4] = static_cast<char>('0' + amics[i]);
+        EPIAP_MIC_RECORD_INPUT in = input;
+        in.Channels = 1;
+        in.Input[0] = amics[i];
+        done[i] = Record(device, in, path, &levels[i]);
+        ok = done[i] && ok;
+        // Without a clean end the next start is not safe.
+        if (!done[i]) break;
+    }
+    std::printf("\n===== MICSCAN: %u ms each, converter gain %u =====\n", input.DurationMs, input.Gain);
+    for (UINT32 i = 0; i < 3; ++i) {
+        if (done[i])
+            std::printf("  AMIC%u  peak %5d (%6.1f dBFS)  RMS %8.1f (%6.1f dBFS)\n", amics[i], levels[i].Peak, epi::audio::PcmDb(levels[i].Peak),
+                        levels[i].Rms, epi::audio::PcmDb(levels[i].Rms));
+        else std::printf("  AMIC%u  no recording\n", amics[i]);
+    }
+    std::printf("Compare a run in silence with a run with sound. A microphone that shows the same level in both does not hear.\n");
+    return ok;
 }
 
 int Usage()
 {
     std::printf("Usage: epiaudioprobe.exe [adsp|afe|tfa|pll|smmu|all]\n"
                 "       epiaudioprobe.exe tone [receiver|speaker] [duration_ms] [peak_dbfs]\n"
+                "       epiaudioprobe.exe [micpower|micvote|micregs]\n"
+                "       epiaudioprobe.exe [micswr|miccodec] [cpu0]\n"
+                "       epiaudioprobe.exe rec [ms] [mono|stereo] [gain] [out.wav] [amicN|amicN_M] [cpu0]\n"
+                "       epiaudioprobe.exe micscan [ms] [gain] [cpu0]\n"
                 "  adsp  GLINK/APR connection and ADSP service versions\n"
                 "  afe   start PRIMARY_MI2S_RX for 100 ms, silent\n"
                 "  tfa   reset and identify both TFA9873 amplifiers\n"
@@ -422,6 +733,19 @@ int Usage()
                 "  all   adsp, tfa, afe, pll\n"
                 "  tone  AUDIBLE: 440 Hz on the top speaker, 554 Hz on the bottom one\n"
                 "        defaults: receiver 1500 -24; limits: 100..5000 ms, -60..-12 dBFS\n"
+                "Microphones. Run them in this order, each only after a clean run of the one before;\n"
+                "save open work first, a wrong LPASS access restarts the phone:\n"
+                "  micpower  codec reset pin and rails L17/L18, read only, without the ADSP\n"
+                "  micvote   LPASS votes and TX clocks on for 100 ms and off again, no register access\n"
+                "  micregs   first LPASS reads: version, LPI pins, TX macro\n"
+                "  micswr    start the SoundWire master and find the codec\n"
+                "  miccodec  identify and set up the codec, microphone bias on\n"
+                "  rec       record to a WAV file; defaults: 3000 mono 6 mic.wav\n"
+                "            limits: 100..5000 ms, gain 0..20 in steps of 1.5 dB\n"
+                "            amicN: microphone 1, 3 or 5 (default 5); stereo amicN_M: left and right (default amic5_3)\n"
+                "  micscan   record AMIC1, AMIC3 and AMIC5 one after the other to amicN.wav and compare the levels;\n"
+                "            defaults: 3000 20\n"
+                "  cpu0      the other SoundWire command FIFO; only if the codec is found but never answers\n"
                 "Exit code: 0 all passed, 1 a test failed, 2 usage or driver not available.\n");
     return 2;
 }
@@ -448,6 +772,63 @@ bool ParseTone(int argc, char** argv, EPIAP_TONE_INPUT* in)
     return true;
 }
 
+// "cpu0" may follow as the last argument.
+UINT32 ParseFifo(int* argc, char** argv)
+{
+    if (*argc < 3 || _stricmp(argv[*argc - 1], "cpu0")) return 0;
+    --*argc;
+    return EPIAP_MIC_FIFO_CPU0;
+}
+
+// "amicN" or "amicN_M" may follow as the last argument. False: it is there but wrong.
+bool ParseInputs(int* argc, char** argv, UINT32 (&input)[2])
+{
+    if (*argc < 3 || _strnicmp(argv[*argc - 1], "amic", 4) || std::strchr(argv[*argc - 1], '.')) return true;
+    const char* text = argv[--*argc] + 4;
+    const auto valid = [](char c) { return c == '1' || c == '3' || c == '5'; };
+    if (!valid(text[0])) return false;
+    input[0] = static_cast<UINT32>(text[0] - '0');
+    if (!text[1]) return true;
+    if (text[1] != '_' || !valid(text[2]) || text[3]) return false;
+    input[1] = static_cast<UINT32>(text[2] - '0');
+    return input[0] != input[1];
+}
+
+bool ParseScan(int argc, char** argv, EPIAP_MIC_RECORD_INPUT* in)
+{
+    long duration = EPIAP_MIC_DEFAULT_MS;
+    long gain = EPIAP_MIC_MAX_GAIN;
+    if (argc > 4) return false;
+    if (argc > 2 && !ParseNumber(argv[2], EPIAP_MIC_MIN_MS, EPIAP_MIC_MAX_MS, &duration)) return false;
+    if (argc > 3 && !ParseNumber(argv[3], 0, EPIAP_MIC_MAX_GAIN, &gain)) return false;
+    in->DurationMs = static_cast<UINT32>(duration);
+    in->Gain = static_cast<UINT32>(gain);
+    return true;
+}
+
+bool ParseRecord(int argc, char** argv, EPIAP_MIC_RECORD_INPUT* in, const char** path)
+{
+    UINT32 input[2] = {};
+    if (!ParseInputs(&argc, argv, input)) return false;
+    long duration = EPIAP_MIC_DEFAULT_MS;
+    long gain = EPIAP_MIC_DEFAULT_GAIN;
+    *path = "mic.wav";
+    in->Channels = 1;
+    if (argc > 6) return false;
+    if (argc > 2 && !ParseNumber(argv[2], EPIAP_MIC_MIN_MS, EPIAP_MIC_MAX_MS, &duration)) return false;
+    if (argc > 3 && !_stricmp(argv[3], "stereo")) in->Channels = 2;
+    else if (argc > 3 && _stricmp(argv[3], "mono")) return false;
+    if (argc > 4 && !ParseNumber(argv[4], 0, EPIAP_MIC_MAX_GAIN, &gain)) return false;
+    if (argc > 5) *path = argv[5];
+    if (in->Channels == 1 && input[1]) return false;
+    if (in->Channels == 2 && input[0] && !input[1]) return false;
+    in->Input[0] = input[0] ? input[0] : 5;
+    in->Input[1] = in->Channels == 1 ? 0 : input[1] ? input[1] : 3;
+    in->DurationMs = static_cast<UINT32>(duration);
+    in->Gain = static_cast<UINT32>(gain);
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -456,14 +837,27 @@ int main(int argc, char** argv)
     const char* test = argv[1];
     const bool tone = !_stricmp(test, "tone");
     EPIAP_TONE_INPUT toneInput = {};
-    if (tone ? !ParseTone(argc, argv, &toneInput) : argc != 2) return Usage();
+    const bool rec = !_stricmp(test, "rec");
+    const bool scan = !_stricmp(test, "micscan");
+    const bool micSwr = !_stricmp(test, "micswr");
+    const bool micCodec = !_stricmp(test, "miccodec");
+    EPIAP_MIC_RECORD_INPUT recInput = {};
+    EPIAP_MIC_BUS_INPUT busInput = {};
+    const char* wav = nullptr;
+    if (rec || scan || micSwr || micCodec) recInput.Flags = busInput.Flags = ParseFifo(&argc, argv);
+    if (tone ? !ParseTone(argc, argv, &toneInput) : rec ? !ParseRecord(argc, argv, &recInput, &wav)
+             : scan ? !ParseScan(argc, argv, &recInput) : argc != 2) return Usage();
+    const bool micPower = !_stricmp(test, "micpower");
+    const bool micVote = !_stricmp(test, "micvote");
+    const bool micRegs = !_stricmp(test, "micregs");
     const bool smmu = !_stricmp(test, "smmu");
     const bool all = !_stricmp(test, "all");
     const bool adsp = all || !_stricmp(test, "adsp");
     const bool tfa = all || !_stricmp(test, "tfa");
     const bool afe = all || !_stricmp(test, "afe");
     const bool pll = all || !_stricmp(test, "pll");
-    if (!adsp && !tfa && !afe && !pll && !smmu && !tone) return Usage();
+    if (!adsp && !tfa && !afe && !pll && !smmu && !tone && !micPower && !micVote && !micRegs && !micSwr && !micCodec && !rec && !scan)
+        return Usage();
 
     HANDLE device = CreateFileW(EPIAP_WIN32_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
     if (device == INVALID_HANDLE_VALUE) {
@@ -480,6 +874,13 @@ int main(int argc, char** argv)
     if (pll) ok = Run<EPIAP_PLL_RESULT>(device, "PLL", IOCTL_EPIAUDIO_TEST_PLL_LOCK) && ok;
     if (smmu) ok = Run<EPIAP_SMMU_RESULT>(device, "SMMU", IOCTL_EPIAUDIO_CHECK_SMMU) && ok;
     if (tone) ok = Run<EPIAP_TONE_RESULT>(device, "TONE", IOCTL_EPIAUDIO_PLAY_TONE, &toneInput, sizeof(toneInput)) && ok;
+    if (micPower) ok = Run<EPIAP_MIC_POWER_RESULT>(device, "MICPOWER", IOCTL_EPIAUDIO_MIC_POWER) && ok;
+    if (micVote) ok = Run<EPIAP_MIC_VOTE_RESULT>(device, "MICVOTE", IOCTL_EPIAUDIO_MIC_VOTE) && ok;
+    if (micRegs) ok = Run<EPIAP_MIC_REGS_RESULT>(device, "MICREGS", IOCTL_EPIAUDIO_MIC_REGS) && ok;
+    if (micSwr) ok = Run<EPIAP_MIC_BUS_RESULT>(device, "MICSWR", IOCTL_EPIAUDIO_MIC_SWR, &busInput, sizeof(busInput)) && ok;
+    if (micCodec) ok = Run<EPIAP_MIC_BUS_RESULT>(device, "MICCODEC", IOCTL_EPIAUDIO_MIC_CODEC, &busInput, sizeof(busInput)) && ok;
+    if (rec) ok = Record(device, recInput, wav) && ok;
+    if (scan) ok = ScanMics(device, recInput) && ok;
     CloseHandle(device);
     return ok ? 0 : 1;
 }

@@ -1,4 +1,4 @@
-# spacewar-audio (`TFA9873 Audio`)
+# spacewar-audio (`Nothing Phone (1) Audio`)
 
 Independent open-source Windows 11 ARM64 **PortCls WaveRT** audio driver for the **Nothing Phone (1)** (`spacewar`, Qualcomm Snapdragon 778G / SM7325), developed from scratch based on reverse engineering and mainline Linux hardware descriptions.
 
@@ -29,15 +29,29 @@ src\driver\build_epiaudio.cmd
 rem Build diagnostic probe EpiAudioProbe.sys + epiaudioprobe.exe (ARM64)
 src\probe\build_epiaudio_probe.cmd
 
-rem Run all 7 host unit test suites (q6apr, tfa9873, tlmm_i2c, probe_flow, wavert_engine, portcls_glue, protect)
+rem Run all 9 host unit test suites (q6apr, tfa9873, tlmm_i2c, probe_flow, wavert_engine, portcls_glue, protect, mic_probe, duplex_capture)
 src\probe\build_host_tests.cmd
 ```
 
-## Planned (Stage A-4)
+## Microphones (`v1.1.0.1` — Verified on Real Silicon)
 
-- Internal microphones (`AMIC1` + `AMIC5` via WCD938x SoundWire TX `0x03230000` + Reset GPIO83 → `TX_CDC_DMA_TX_3`) → Windows WaveRT capture endpoint.
+- **Capture endpoint:** `WaveMic` + `TopologyMic` (`WCD9385 Audio`), 48 kHz 16-bit, mono and stereo (shared & exclusive, including exact 4096-frame mono `hnsBufferDuration=0`), Windows volume and mute.
+- **Verified microphone inputs (`micscan` + 880 Hz tone vs silence):**
+  - **`AMIC3`** (ADC2 / `INP3`, SWR Port 1): loud primary microphone (silence RMS 194 -> tone RMS 8540).
+  - **`AMIC5`** (ADC4 / `INP5`, SWR Port 2): working secondary microphone (silence RMS 80 -> tone RMS 2690).
+  - **`AMIC1`**: silent on the test phone (ADC noise floor only).
+  - Default `MicInputLeft=5` / `MicInputRight=5` (both channels AMIC5); set `MicInputLeft=5, MicInputRight=3` (or `3` / `5`) for true dual-microphone stereo. Mute writes exact zeros, and the first 0.4 s of a recording are silent while filters settle.
+- **Speaker and microphones share one GLINK/APR session** (`src/epi_apr_hub.*`) and run alone or together (full duplex verified, zero faults/underruns/overruns).
+- LPASS votes and clocks, SoundWire, WCD9385 and the codec reset are on only while a client records.
+- `Services\EpiAudio\Parameters`: `MicAnalogGain` 0..20 (1.5 dB steps, default 18), `MicBoostDb` 0..30 (software, default 6). Results:
+  `Services\EpiAudio\MicStatus`.
+- The hardware sequence is the one that `epiaudioprobe.exe` has run on real silicon (`micpower`, `micvote`, `micregs`, `micswr`, `miccodec`,
+  `rec [ms] [mono|stereo] [gain] [out.wav] [amicN]`); `micscan` compares the three microphones (see `src/WCD938X_MIC_SPEC.md`). Do not run the probe while a stream is open.
+
+## Planned
+
 - USB-C analog headset (`FSA4480` + WCD938x RX).
 
 ## License
 
-MIT — see SPDX headers in each source file. Hardware register/protocol provenance is documented in `src/GLINK_APR_SPEC.md`, `src/TFA9873_HW_SPEC.md`, and `src/ADSP_SHMEM_SPEC.md`.
+MIT — see SPDX headers in each source file. Hardware register/protocol provenance is documented in `src/GLINK_APR_SPEC.md`, `src/TFA9873_HW_SPEC.md`, `src/ADSP_SHMEM_SPEC.md`, and `src/WCD938X_MIC_SPEC.md`.

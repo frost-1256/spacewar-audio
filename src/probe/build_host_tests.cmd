@@ -1,9 +1,9 @@
 @echo off
 rem Builds and runs the host tests. Never touches device hardware.
-rem   build_host_tests.cmd            all seven, one after the other
+rem   build_host_tests.cmd            all nine, one after the other
 rem   build_host_tests.cmd NAME       one of q6apr_test, tfa9873_test, tlmm_i2c_test, probe_flow_test,
-rem                                   wavert_engine_test, portcls_glue_test, protect_test
-rem   build_host_tests.cmd NAME PART  only the tests of NAME whose name contains PART (probe_flow_test, wavert_engine_test, protect_test)
+rem                                   wavert_engine_test, portcls_glue_test, protect_test, mic_probe_test, duplex_capture_test
+rem   build_host_tests.cmd NAME PART  only the tests of NAME whose name contains PART (probe_flow_test, wavert_engine_test, protect_test, mic_probe_test, duplex_capture_test)
 rem Each test has its own output directory, so several can run at the same time.
 rem Set TFA_CNT to a copy of the stock tfa98xx.cnt if it is not in ..\stock-rom: tfa9873_test compares
 rem the amplifier module with it.
@@ -19,7 +19,7 @@ if not defined TFA_CNT set "TFA_CNT=%ROOT%\..\stock-rom\vx\firmware\tfa98xx.cnt"
 if not exist "%TFA_CNT%" set "TFA_CNT="
 set "TESTS=%~1"
 set "PART=%~2"
-if not defined TESTS set "TESTS=q6apr_test tfa9873_test tlmm_i2c_test probe_flow_test wavert_engine_test portcls_glue_test protect_test"
+if not defined TESTS set "TESTS=q6apr_test tfa9873_test tlmm_i2c_test probe_flow_test wavert_engine_test portcls_glue_test protect_test mic_probe_test duplex_capture_test"
 for %%T in (%TESTS%) do call :run %%T || exit /b 1
 echo HOST_TESTS_OK: %TESTS%
 exit /b 0
@@ -46,7 +46,8 @@ setlocal
 set "INCLUDE="
 cl %GLUE% /GS- /X /external:I "%KM%\km" /external:I "%KM%\km\crt" /external:I "%KM%\shared" /Fo"%OUT%\\" /Fd"%OUT%\glue.pdb" ^
  "%ROOT%\src\driver\driver.cxx" "%ROOT%\src\driver\wave.cxx" "%ROOT%\src\driver\topology.cxx" "%ROOT%\src\epi_audio_device.cxx" ^
- "%ROOT%\src\epi_audio_engine.cxx" "%ROOT%\src\epi_speaker_hw.cxx" "%ROOT%\src\epi_glink.cxx" "%ROOT%\src\epi_q6apr.cxx" ^
+ "%ROOT%\src\epi_audio_engine.cxx" "%ROOT%\src\epi_capture_engine.cxx" "%ROOT%\src\epi_stream_client.cxx" ^
+ "%ROOT%\src\epi_speaker_hw.cxx" "%ROOT%\src\epi_mic_hw.cxx" "%ROOT%\src\epi_apr_hub.cxx" "%ROOT%\src\epi_glink.cxx" "%ROOT%\src\epi_q6apr.cxx" ^
  "%ROOT%\src\epi_tfa9873.cxx" "%SOURCE%" || exit /b 1
 endlocal
 cl /nologo /c /EHsc /W4 /WX /O2 /MT /std:c++17 /Fo"%OUT%\\" "%ROOT%\tests\portcls_stubs.cxx" || exit /b 1

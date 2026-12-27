@@ -103,8 +103,8 @@ static void ExWaitForRundownProtectionRelease(EX_RUNDOWN_REF* r)
 static void* ExAllocatePool2(ULONGLONG, size_t n, ULONG) { g_poolCount++; return calloc(1, n); }
 static void ExFreePoolWithTag(void* p, ULONG) { g_poolCount--; free(p); }
 
-struct OBJECT_ATTRIBUTES { int unused; };
-#define InitializeObjectAttributes(a, b, c, d, e) ((a)->unused = 0)
+struct OBJECT_ATTRIBUTES { const void* name; ULONG flags; };
+#define InitializeObjectAttributes(a, b, c, d, e) ((a)->name = (b), (a)->flags = (c))
 struct ThreadStart { void (*fn)(void*); void* ctx; };
 static DWORD WINAPI ThreadTramp(void* p) { ThreadStart s = *(ThreadStart*)p; delete (ThreadStart*)p; s.fn(s.ctx); return 0; }
 static int g_threadTypeStorage;
@@ -229,6 +229,67 @@ static void TestBuilders()
     n = EpiAsmBuildWrite(b, cap, 1, 1, 0xCAFE, 0x180002000ull, 0x800, 9);
     CHECK(Same(b, n, Cmd(7, 0x10DAB, 52, 0x101, 0x101, 9).u32(0x80002000).u32(1).u32(0xCAFE).u32(0x800).u32(9).u32(0).u32(0).u32(0)));
 
+    // The microphones: WCD938X_MIC_SPEC.md, sections 4.2 and 7
+    n = EpiAfeBuildHwVote(b, cap, 3);
+    CHECK(Same(b, n, Cmd(4, 0x100F4, 32, 0, 0).u32(3).u8('L').u8('P').u8('A').u8('S').u8('S').u8('_').u8('H').u8(0)));
+    n = EpiAfeBuildHwVote(b, cap, 4);
+    CHECK(Same(b, n, Cmd(4, 0x100F4, 32, 0, 0).u32(4).u8('L').u8('P').u8('A').u8('S').u8('S').u8('_').u8('H').u8(0)));
+    n = EpiAfeBuildHwDevote(b, cap, 4, 0x12345678);
+    CHECK(Same(b, n, Cmd(4, 0x100F6, 28, 0, 0).u32(4).u32(0x12345678)));
+    for (UINT32 clock : {0x30Cu, 0x30Du})
+    {
+        n = EpiAfeBuildClockSet(b, cap, clock, EPI_SPACEWAR_MIC_CLK_HZ);
+        CHECK(Same(b, n, Cmd(4, 0x100F3, 68, 0, 0).u32(32).u32(0).u32(0).u32(0).u32(0x1028F).u32(0x10290).u16(20).u16(0)
+                             .u32(1).u32(clock).u32(19200000).u16(1).u16(0).u32(1)));
+        n = EpiAfeBuildClockSet(b, cap, clock, 0);
+        CHECK(Same(b, n, Cmd(4, 0x100F3, 68, 0, 0).u32(32).u32(0).u32(0).u32(0).u32(0x1028F).u32(0x10290).u16(20).u16(0)
+                             .u32(1).u32(clock).u32(0).u16(1).u16(0).u32(0)));
+    }
+    n = EpiAfeBuildCodecDmaConfig(b, cap, EPI_SPACEWAR_MIC_PORT, &mono, EPI_SPACEWAR_MIC_MASK_MONO);
+    CHECK(Same(b, n, Cmd(4, 0x100EF, 64, 0, 0).u16(0xB037).u16(28).u32(0).u32(0).u32(0).u32(0x1020C).u32(0x102B8).u16(16).u16(0)
+                         .u32(1).u32(48000).u16(16).u16(0).u16(1).u16(0x0002)));
+    n = EpiAfeBuildCodecDmaConfig(b, cap, EPI_SPACEWAR_MIC_PORT, &s16, EPI_SPACEWAR_MIC_MASK_STEREO);
+    CHECK(Same(b, n, Cmd(4, 0x100EF, 64, 0, 0).u16(0xB037).u16(28).u32(0).u32(0).u32(0).u32(0x1020C).u32(0x102B8).u16(16).u16(0)
+                         .u32(1).u32(48000).u16(16).u16(0).u16(2).u16(0x0006)));
+    n = EpiAfeBuildPortCmd(b, cap, EPI_SPACEWAR_MIC_PORT, EPI_AFE_PORT_CMD_DEVICE_START);
+    CHECK(Same(b, n, Cmd(4, 0x100E5, 24, 0, 0).u16(0xB037).u16(0)));
+    n = EpiAfeBuildPortCmd(b, cap, EPI_SPACEWAR_MIC_PORT, EPI_AFE_PORT_CMD_DEVICE_STOP);
+    CHECK(Same(b, n, Cmd(4, 0x100E6, 24, 0, 0).u16(0xB037).u16(0)));
+
+    n = EpiAdmBuildOpen(b, cap, EPI_SPACEWAR_MIC_PORT, &mono, EPI_ADM_TOPOLOGY_NULL_COPP, EPI_ADM_PATH_LIVE_REC);
+    CHECK(Same(b, n, Cmd(8, 0x10326, 48, 0xB037, 0xB037).u16(0).u16(2).u16(0xB037).u16(0xFFFF).u32(0x10312).u16(1).u16(16)
+                         .u32(48000).u8(3).zero(7)));
+    n = EpiAdmBuildOpen(b, cap, EPI_SPACEWAR_MIC_PORT, &s16, EPI_ADM_TOPOLOGY_NULL_COPP, EPI_ADM_PATH_LIVE_REC);
+    CHECK(Same(b, n, Cmd(8, 0x10326, 48, 0xB037, 0xB037).u16(0).u16(2).u16(0xB037).u16(0xFFFF).u32(0x10312).u16(2).u16(16)
+                         .u32(48000).u8(1).u8(2).zero(6)));
+    n = EpiAdmBuildOpenV8(b, cap, EPI_SPACEWAR_MIC_PORT, &s16, EPI_ADM_TOPOLOGY_NULL_COPP, EPI_ADM_PATH_LIVE_REC);
+    CHECK(Same(b, n, Cmd(8, 0x1036A, 48, 0xB037, 0xB037).u16(0).u16(2).u32(0x10312).u16(0xB037).u16(0xFFFF).u16(0xFFFF).u16(0)
+                         .u16(2).u16(16).u32(48000).u8(1).u8(2).zero(2)));
+    n = EpiAdmBuildMatrixMap(b, cap, 2, copps, 1, EPI_ADM_MATRIX_ID_AUDIO_TX);
+    CHECK(Same(b, n, Cmd(8, 0x10325, 36, 0, 0).u32(1).u32(1).u16(2).u16(1).u16(5).u16(0)));
+    n = EpiAdmBuildClose(b, cap, EPI_SPACEWAR_MIC_PORT, 5);
+    CHECK(Same(b, n, Cmd(8, 0x10327, 20, 0xB037, 5)));
+
+    n = EpiAsmBuildOpenRead(b, cap, 2, 1, 16);
+    CHECK(Same(b, n, Cmd(7, 0x10DB4, 40, 0x201, 0x201).u32(0).u32(0).u32(0x10C68).u32(0x13222).u16(16).u16(0)));
+    n = EpiAsmBuildPcmEncoder(b, cap, 2, 1, &mono);
+    CHECK(Same(b, n, Cmd(7, 0x10C10, 84, 0x201, 0x201).u32(0x10DA3).u32(56).u32(0).u32(48).u16(1).u16(16).u32(48000).u16(1).u16(16)
+                         .u16(0).u16(0).u8(3).zero(31)));
+    n = EpiAsmBuildPcmEncoder(b, cap, 2, 1, &s16);
+    CHECK(Same(b, n, Cmd(7, 0x10C10, 84, 0x201, 0x201).u32(0x10DA3).u32(56).u32(0).u32(48).u16(2).u16(16).u32(48000).u16(1).u16(16)
+                         .u16(0).u16(0).u8(1).u8(2).zero(30)));
+    n = EpiAsmBuildRead(b, cap, 2, 1, 0xCAFE, 0x19ABC1000ull, 1920, 9);
+    CHECK(Same(b, n, Cmd(7, 0x10DAC, 40, 0x201, 0x201, 9).u32(0x9ABC1000).u32(1).u32(0xCAFE).u32(1920).u32(9)));
+
+    CHECK(!EpiAfeBuildHwVote(b, 31, 3) && !EpiAfeBuildHwDevote(b, 27, 3, 1) && !EpiAfeBuildHwDevote(b, cap, 3, 0));
+    CHECK(!EpiAfeBuildCodecDmaConfig(b, 63, 0xB037, &mono, 2) && !EpiAfeBuildCodecDmaConfig(b, cap, 0xB037, &mono, 6) &&
+          !EpiAfeBuildCodecDmaConfig(b, cap, 0xB037, &s16, 2) && !EpiAfeBuildCodecDmaConfig(b, cap, 0xB037, &mono, 0));
+    CHECK(!EpiAsmBuildOpenRead(b, 39, 2, 1, 16) && !EpiAsmBuildOpenRead(b, cap, 0, 1, 16) && !EpiAsmBuildOpenRead(b, cap, 2, 1, 24) &&
+          !EpiAsmBuildPcmEncoder(b, 83, 2, 1, &mono));
+    CHECK(!EpiAsmBuildRead(b, 39, 2, 1, 1, 0x1000, 960, 0) && !EpiAsmBuildRead(b, cap, 2, 1, 1, 0x1010, 960, 0) &&
+          !EpiAsmBuildRead(b, cap, 2, 1, 1, 0x1000, 968, 0) && !EpiAsmBuildRead(b, cap, 2, 1, 1, 0x1000, 0, 0) &&
+          !EpiAsmBuildRead(b, cap, 2, 1, 1, 0x1000, 960, 0x80000000u));
+
     // Rejected arguments
     EPI_PCM_FORMAT bad = {48000, 2, 24};
     CHECK(!EpiAfeBuildI2sConfig(b, cap, 0x1000, &bad, 2, 1) && !EpiAfeBuildI2sConfig(b, cap, 0x1000, &s32, 0, 1) &&
@@ -300,13 +361,52 @@ struct MockDsp
     std::function<void(UINT64, UINT32)> onRead;     // a buffer is read: at its completion, as late as possible
     std::map<UINT32, UINT32> failOpcode;    // opcode -> status
     std::map<UINT32, int>    mute;          // opcode -> number of requests to leave unanswered
+    int    failCommand = 0, muteCommand = 0;    // the n-th command from now, whatever it is
+    int    failMic = 0;                         // the n-th command of the microphones from now
+    static bool OfMic(UINT32 op, const UINT8* p, const UINT8* d)    // buffers do not count
+    {
+        if (op == 0x100F4 || op == 0x100F6 || op == 0x10DB4 || op == 0x10C10) return true;
+        if (op == 0x100F3) return U32(d + 32) == 0x30C || U32(d + 32) == 0x30D;
+        if (op == 0x100EF || op == 0x100E5 || op == 0x100E6) return U16(d) == 0xB037;
+        if (op == 0x10326 || op == 0x1036A || op == 0x10327) return U16(p + 6) == 0xB037;
+        if (op == 0x10325) return U32(d) == 1;
+        if (op == 0x10DAA || op == 0x10BCD) return U16(p + 10) == 0x201;
+        return op == 0x10D92 && U32(d + 8) >> 16 == 0x9BCD;     // kMicPa of the duplex test
+    }
+
+    // Capture. onWrite may change the answer; it stores the samples itself.
+    struct ReadReply { UINT32 token; UINT64 address; UINT32 size, status, handle, bytes, offset, flags; UINT64 time; bool drop; };
+    std::function<void(ReadReply&)> onWrite;
+    std::map<UINT32, UINT32> votes;         // block -> handle
+    std::map<UINT32, UINT32> clocks;        // 0x30C, 0x30D -> Hz
+    bool   micConfig = false, micStarted = false;
+    UINT16 micMask = 0, micChannels = 0, readChannels = 0;
+    UINT64 readTime = 5000000;
+    // Session 2, beside the playback session below.
+    bool   reading = false, readFmt = false, readRunning = false;
+    int    readCopp = -1, readRouted = -1;
+    std::vector<std::pair<UINT32, UINT32>> pendingReads;        // token, address lsw
+    UINT32 lastReadSize = 0;
+    size_t maxPendingReads = 0;
+    int    missedReads = 0;
+    std::vector<UINT32> rejected;           // opcodes that were answered with an error
+    // Mapped memory of both. Handles are never used twice.
+    struct Region { UINT64 base; UINT32 size; };
+    std::map<UINT32, Region> maps;
+    UINT32 nextHandle = 0xCAFE0001;
+    const Region* Find(UINT32 handle, UINT64 a, UINT32 len) const
+    {
+        auto m = maps.find(handle);
+        return m != maps.end() && len && a >= m->second.base && a + len <= m->second.base + m->second.size ? &m->second : nullptr;
+    }
+    bool   LpassOn() const { return votes.size() == 2 && clocks.size() == 2; }
 
     UINT32 bclk = 0;
     bool   i2s = false, started = false;
     UINT16 i2sBits = 0, i2sSdLine = 0;
     int    copp = -1, sessionRouted = -1, session = -1;
-    UINT32 mapHandle = 0, openFmt = 0;
-    UINT64 mapBase = 0;
+    UINT32 openFmt = 0;
+    UINT64 mapBase = 0;                     // the last one mapped
     UINT32 mapSize = 0;
     bool   haveFmt = false, running = false;
     UINT64 pcmBytes = 0;
@@ -317,10 +417,33 @@ struct MockDsp
 
     std::vector<Bytes> NextDone()           // paced mode
     {
-        if (!running || pendingWrites.empty()) return {};
-        const auto w = pendingWrites.front();
-        pendingWrites.erase(pendingWrites.begin());
-        return {WriteDone(w.first, w.second)};
+        std::vector<Bytes> out;
+        if (running && !pendingWrites.empty())
+        {
+            const auto w = pendingWrites.front();
+            pendingWrites.erase(pendingWrites.begin());
+            out.push_back(WriteDone(w.first, w.second));
+        }
+        if (readRunning && pendingReads.empty()) missedReads++;         // the samples are lost
+        if (readRunning && !pendingReads.empty())
+        {
+            const auto r = pendingReads.front();
+            pendingReads.erase(pendingReads.begin());
+            for (auto& b : ReadDone(r.first, r.second)) out.push_back(b);
+        }
+        return out;
+    }
+    UINT32 readHandle = 0, writeHandle = 0;         // of the last buffer in each direction
+    std::vector<Bytes> ReadDone(UINT32 token, UINT32 lsw)
+    {
+        ReadReply r = {token, 1ull << 32 | lsw, lastReadSize, 0, readHandle, lastReadSize, 0, 0x80000000u, readTime, false};
+        if (onWrite) onWrite(r);
+        if (r.drop) return {};
+        const UINT32 frames = r.bytes / (2u * readChannels);
+        readTime += (UINT64)frames * 1000000 / 48000;
+        return {Rsp(7, 0x10D9A, r.token, W().u32(r.status).u32((UINT32)r.address).u32((UINT32)(r.address >> 32)).u32(r.handle).u32(r.bytes)
+                    .u32(r.offset).u32((UINT32)r.time).u32((UINT32)(r.time >> 32)).u32(r.flags).u32(frames).u32(r.token).b,
+                    0x201, 0)};
     }
 
     void Reset()
@@ -331,6 +454,7 @@ struct MockDsp
         fresh.admVersion = admVersion;
         fresh.paced = paced;
         fresh.onRead = onRead;
+        fresh.onWrite = onWrite;
         *this = fresh;
     }
 
@@ -340,8 +464,10 @@ struct MockDsp
     }
     Bytes WriteDone(UINT32 token, UINT32 lsw) const
     {
-        if (onRead) onRead((mapBase & 0xFFFFFFFF00000000ull) | lsw, lastWriteSize);
-        return Rsp(7, 0x10D99, token, W().u32(lsw).u32((UINT32)(mapBase >> 32)).u32(mapHandle).u32(0).b, (UINT32)(session << 8) | 1, 0);
+        const auto m = maps.find(writeHandle);
+        const UINT32 msw = m == maps.end() ? 0 : (UINT32)(m->second.base >> 32);
+        if (onRead) onRead((UINT64)msw << 32 | lsw, lastWriteSize);
+        return Rsp(7, 0x10D99, token, W().u32(lsw).u32(msw).u32(writeHandle).u32(0).b, (UINT32)(session << 8) | 1, 0);
     }
 
     std::vector<Bytes> Handle(const Bytes& pkt)
@@ -351,6 +477,9 @@ struct MockDsp
         CHECK(n >= 20 && U16(p) == 0x0250 && U16(p + 2) == n && p[4] == p[8] && p[5] == 5 && p[9] == 4);
         const UINT32 svc = p[8], op = U32(p + 16), token = U32(p + 12);
         const UINT8* d = p + 20;
+        if (muteCommand && --muteCommand == 0) return {};
+        if (failCommand && --failCommand == 0) return {Basic(p, DSP_EFAILED)};
+        if (failMic && OfMic(op, p, d) && --failMic == 0) return {Basic(p, DSP_EFAILED)};
         auto muted = mute.find(op);
         if (muted != mute.end() && muted->second > 0) { muted->second--; return {}; }
         auto fail = failOpcode.find(op);
@@ -374,6 +503,29 @@ struct MockDsp
                 bclk = U32(d + 44) ? U32(d + 36) : 0;
                 st = (!bclk && started) ? (UINT32)DSP_EFAILED : 0;      // clock removed below a running port
             }
+            // 0x30C before 0x30D, and the other way round when switching off.
+            else if (svc == 4 && n == 68 && U32(d) == 32 && U32(d + 16) == 0x1028F && U32(d + 20) == 0x10290 && U16(d + 24) == 20 &&
+                     U32(d + 28) == 1 && (U32(d + 32) == 0x30C || U32(d + 32) == 0x30D) && votes.size() == 2)
+            {
+                const UINT32 id = U32(d + 32);
+                if (U32(d + 44)) { if (U32(d + 36) == 19200000 && (id == 0x30C || clocks.count(0x30C))) { clocks[id] = 19200000; st = 0; } }
+                else if (id == 0x30D || !clocks.count(0x30D)) { clocks.erase(id); st = 0; }
+            }
+            break;
+        case 0x100F4:
+            if (svc == 4 && n == 32 && !memcmp(d + 4, "LPASS_H", 8) && (U32(d) == 3 || (U32(d) == 4 && votes.count(3))) && !votes.count(U32(d)))
+            {
+                votes[U32(d)] = 0x40000000u + U32(d);
+                log.push_back(op);
+                return {Rsp(4, 0x100F5, token, W().u32(votes[U32(d)]).b)};
+            }
+            break;
+        case 0x100F6:
+            if (svc == 4 && n == 28 && votes.count(U32(d)) && votes[U32(d)] == U32(d + 4) && clocks.empty() && !(U32(d) == 3 && votes.count(4)))
+            {
+                votes.erase(U32(d));
+                st = 0;
+            }
             break;
         case 0x100EF:
             if (svc == 4 && n == 68 && U16(d) == 0x1000 && U16(d + 2) == 32 && U32(d + 16) == 0x1020C && U32(d + 20) == 0x1020D &&
@@ -384,6 +536,16 @@ struct MockDsp
                 i2s = true;
                 st = 0;
             }
+            else if (svc == 4 && n == 64 && U16(d) == 0xB037 && U16(d + 2) == 28 && !U32(d + 4) && !U32(d + 8) && !U32(d + 12) &&
+                     U32(d + 16) == 0x1020C && U32(d + 20) == 0x102B8 && U16(d + 24) == 16 && U32(d + 28) == 1 && U32(d + 32) == 48000 &&
+                     U16(d + 36) == 16 && !U16(d + 38) && !micStarted &&
+                     ((U16(d + 40) == 1 && U16(d + 42) == 2) || (U16(d + 40) == 2 && U16(d + 42) == 6)))
+            {
+                micChannels = U16(d + 40);
+                micMask = U16(d + 42);
+                micConfig = true;
+                st = 0;
+            }
             break;
         case 0x100E5:
             if (svc == 4 && n == 24 && U16(d) == 0x1000)
@@ -391,22 +553,47 @@ struct MockDsp
                 st = (i2s && !started && bclk == 48000u * 2 * i2sBits) ? 0 : (UINT32)DSP_EFAILED;
                 if (!st) started = true;
             }
+            else if (svc == 4 && n == 24 && U16(d) == 0xB037)
+            {
+                st = micConfig && !micStarted && LpassOn() ? 0 : (UINT32)DSP_EFAILED;
+                if (!st) micStarted = true;
+            }
             break;
         case 0x100E6:
             if (svc == 4 && n == 24 && U16(d) == 0x1000) { st = started ? 0 : (UINT32)DSP_EALREADY; started = false; }
+            else if (svc == 4 && n == 24 && U16(d) == 0xB037) { st = micStarted ? 0 : (UINT32)DSP_EALREADY; micStarted = micConfig = false; }
+            break;
+        case 0x10DB4:
+            if (svc == 7 && n == 40 && !reading && U16(p + 6) == 0x201 && U16(p + 10) == 0x201 && !U32(d) && !U32(d + 4) &&
+                U32(d + 8) == 0x10C68 && U32(d + 12) == 0x13222 && U16(d + 16) == 16 && !U16(d + 18))
+            {
+                reading = true;
+                st = 0;
+            }
+            break;
+        case 0x10C10:
+            if (svc == 7 && n == 84 && reading && U16(p + 10) == 0x201 && U32(d) == 0x10DA3 && U32(d + 4) == 56 && !U32(d + 8) &&
+                U32(d + 12) == 48 && U16(d + 16) >= 1 && U16(d + 16) <= 2 && U16(d + 18) == 16 && U32(d + 20) == 48000 && U16(d + 24) == 1 &&
+                U16(d + 26) == 16 && !U32(d + 28) && (U16(d + 16) == 1 ? d[32] == 3 && !d[33] : d[32] == 1 && d[33] == 2))
+            {
+                readChannels = U16(d + 16);
+                readFmt = true;
+                st = 0;
+            }
             break;
         case 0x10D92:
             if (svc == 7 && n == 40 && U16(d) == 3 && U16(d + 2) == 1 && !(U32(d + 8) & 0xFFF) && !(U32(d + 16) & 0xFFF))
             {
                 mapBase = ((UINT64)U32(d + 12) << 32) | U32(d + 8);
                 mapSize = U32(d + 16);
-                mapHandle = 0xCAFE0001;
+                const UINT32 handle = nextHandle++;
+                maps[handle] = {mapBase, mapSize};
                 log.push_back(op);
-                return {Rsp(7, 0x10D93, token, W().u32(mapHandle).b)};
+                return {Rsp(7, 0x10D93, token, W().u32(handle).b)};
             }
             break;
         case 0x10D94:
-            if (svc == 7 && n == 24 && U32(d) == mapHandle && mapHandle) { mapHandle = 0; st = 0; }
+            if (svc == 7 && n == 24 && maps.erase(U32(d))) st = 0;
             break;
         case 0x10DB3:
             if (svc == 7 && n == 36 && session < 0 && U16(p + 6) == U16(p + 10))
@@ -432,6 +619,13 @@ struct MockDsp
                 // Acknowledge first: the engine must keep waiting for the real response.
                 return {Basic(p, 0), Rsp(8, 0x10329, token, W().u32(0).u16((UINT32)copp).u16(0).b, U16(p + 6))};
             }
+            if (svc == 8 && n == 48 && !U16(d) && U16(d + 2) == 2 && U16(d + 4) == 0xB037 && U16(d + 6) == 0xFFFF && U16(d + 12) == micChannels &&
+                U16(d + 14) == 16 && U32(d + 16) == 48000)
+            {
+                readCopp = 7;
+                log.push_back(op);
+                return {Rsp(8, 0x10329, token, W().u32(0).u16((UINT32)readCopp).u16(0).b, U16(p + 6))};
+            }
             break;
         case 0x1036A:
             if (svc == 8 && n == 48 && U16(d + 2) == 1 && U16(d + 8) == 0x1000 && U16(d + 10) == 0xFFFF && U16(d + 12) == 0xFFFF &&
@@ -441,18 +635,42 @@ struct MockDsp
                 log.push_back(op);
                 return {Rsp(8, 0x1036B, token, W().u32(0).u16((UINT32)copp).u16(0).b, U16(p + 6))};
             }
+            if (svc == 8 && n == 48 && !U16(d) && U16(d + 2) == 2 && U16(d + 8) == 0xB037 && U16(d + 10) == 0xFFFF && U16(d + 12) == 0xFFFF &&
+                !U16(d + 14) && U16(d + 16) == micChannels && U16(d + 18) == 16 && U32(d + 20) == 48000)
+            {
+                readCopp = 8;
+                log.push_back(op);
+                return {Rsp(8, 0x1036B, token, W().u32(0).u16((UINT32)readCopp).u16(0).b, U16(p + 6))};
+            }
             break;
         case 0x10325:
-            if (svc == 8 && n == 36 && U32(d) == 0 && U32(d + 4) == 1 && U16(d + 10) == 1 && U16(d + 12) == copp && U16(d + 8) == session)
+            if (svc == 8 && n == 36 && U32(d) == 1 && U32(d + 4) == 1 && U16(d + 8) == 2 && reading && U16(d + 10) == 1 && U16(d + 12) == readCopp)
+            {
+                readRouted = 2;
+                st = 0;
+            }
+            else if (svc == 8 && n == 36 && U32(d) == 0 && U32(d + 4) == 1 && U16(d + 10) == 1 && U16(d + 12) == copp && U16(d + 8) == session)
             {
                 sessionRouted = session;
                 st = 0;
             }
             break;
         case 0x10327:
-            if (svc == 8 && n == 20 && U16(p + 10) == copp) { copp = -1; sessionRouted = -1; st = 0; }
+            if (svc == 8 && n == 20 && U16(p + 6) == 0xB037) { if (U16(p + 10) == readCopp) { readCopp = readRouted = -1; st = 0; } }
+            else if (svc == 8 && n == 20 && U16(p + 10) == copp) { copp = -1; sessionRouted = -1; st = 0; }
             break;
         case 0x10DAA:
+            if (svc == 7 && n == 32 && U16(p + 10) == 0x201)
+            {
+                if (!reading || readRouted != 2 || !readFmt || !micStarted) { st = DSP_EFAILED; break; }
+                readRunning = true;
+                log.push_back(op);
+                out.push_back(Basic(p, 0));
+                if (paced) return out;
+                for (auto& r : pendingReads) for (auto& b : ReadDone(r.first, r.second)) out.push_back(b);
+                pendingReads.clear();
+                return out;
+            }
             if (svc == 7 && n == 32 && session >= 1 && sessionRouted == session && haveFmt && started)
             {
                 running = true;
@@ -469,8 +687,9 @@ struct MockDsp
             const UINT64 a = ((UINT64)U32(d + 4) << 32) | U32(d);
             const UINT32 len = U32(d + 12);
             CHECK(!(token & 0x80000000u) && token == U32(d + 16));
-            if (svc != 7 || n != 52 || U32(d + 8) != mapHandle || !mapHandle || a < mapBase || a + len > mapBase + mapSize) break;
+            if (svc != 7 || n != 52 || U16(p + 10) >> 8 != session || !Find(U32(d + 8), a, len)) break;
             log.push_back(op);
+            writeHandle = U32(d + 8);
             pcmBytes += len;
             lastWriteSize = len;
             if (running && !paced) return {WriteDone(token, U32(d))};
@@ -478,7 +697,31 @@ struct MockDsp
             maxPending = std::max(maxPending, pendingWrites.size());
             return {};
         }
+        case 0x10DAC:
+        {
+            const UINT64 a = ((UINT64)U32(d + 4) << 32) | U32(d);
+            const UINT32 len = U32(d + 12);
+            CHECK(!(token & 0x80000000u) && token == U32(d + 16));
+            if (svc != 7 || n != 40 || U16(p + 10) != 0x201 || !reading || (a & 31) || (len & 31) || a >> 32 != 1 || !Find(U32(d + 8), a, len)) break;
+            log.push_back(op);
+            readHandle = U32(d + 8);
+            lastReadSize = len;
+            if (readRunning && !paced) return ReadDone(token, U32(d));
+            pendingReads.push_back({token, U32(d)});
+            maxPendingReads = std::max(maxPendingReads, pendingReads.size());
+            return {};
+        }
         case 0x10BCD:
+            if (svc == 7 && n == 20 && U16(p + 10) == 0x201 && reading)
+            {
+                out.push_back(Basic(p, 0));
+                for (auto& r : pendingReads)    // buffers still queued come back empty
+                    out.push_back(Rsp(7, 0x10D9A, r.first, W().u32(0).u32(r.second).u32(1).u32(readHandle).zero(24).u32(r.first).b, 0x201, 0));
+                reading = readFmt = readRunning = false;
+                pendingReads.clear();
+                log.push_back(op);
+                return out;
+            }
             if (svc == 7 && n == 20 && U16(p + 10) >> 8 == session) { session = -1; running = haveFmt = false; pendingWrites.clear(); st = 0; }
             break;
         default:
@@ -486,9 +729,11 @@ struct MockDsp
             break;
         }
         if (!st) log.push_back(op);
+        else rejected.push_back(op);
         return {Basic(p, st)};
     }
-    bool Clean() const { return !bclk && !started && copp < 0 && session < 0 && !mapHandle && !running; }
+    bool Clean() const { return !bclk && !started && copp < 0 && session < 0 && maps.empty() && !running &&
+                                       votes.empty() && clocks.empty() && !micStarted && !reading && readCopp < 0; }
 };
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -791,7 +1036,7 @@ static void Playback(Stack& s, const EPI_PCM_FORMAT& fmt, bool speakerHelper, bo
     CHECK(EpiAsmOpenWrite(&s.apr, session, stream, fmt.BitsPerSample, v5) == EPI_APR_OK);
     EPI_ASM_MAP_REGION region = {(UINT32)dspBase, (UINT32)(dspBase >> 32), period * periods};
     UINT32 handle = 0;
-    CHECK(EpiAsmMapRegions(&s.apr, &region, 1, &handle) == EPI_APR_OK && handle == 0xCAFE0001);
+    CHECK(EpiAsmMapRegions(&s.apr, &region, 1, &handle) == EPI_APR_OK && handle >= 0xCAFE0001);
     CHECK(EpiAsmSetPcmFormat(&s.apr, session, stream, &fmt, v5) == EPI_APR_OK);
 
     UINT16 copp = 0;
@@ -845,6 +1090,63 @@ static void TestRoundTrip()
         Playback(s, {48000, 2, 16}, false);
         printf("  S16_LE SD1: %zu DSP commands, %llu PCM bytes\n", s.glink.dsp.log.size(), (unsigned long long)s.glink.dsp.pcmBytes);
     }
+}
+
+// The same for the microphones, without any register: votes, clocks, port, stream and back.
+static void Capture(Stack& s, const EPI_PCM_FORMAT& fmt, bool admV8)
+{
+    static UINT64 dspBase = 0x19ABC1000ull;
+    static std::mutex m;
+    static std::condition_variable cv;
+    static std::vector<EPI_ASM_EVENT_READ_DONE_V2> got;
+    got.clear();
+    const UINT16 port = EPI_SPACEWAR_MIC_PORT;
+    const UINT32 bytes = 480 * 2 * fmt.Channels;
+    UINT32 macro = 0, dcodec = 0, handle = 0;
+    CHECK(EpiAfeVoteHw(&s.apr, EPI_AFE_HW_BLOCK_MACRO, &macro) == EPI_APR_OK && macro == 0x40000003);
+    CHECK(EpiAfeVoteHw(&s.apr, EPI_AFE_HW_BLOCK_DCODEC, &dcodec) == EPI_APR_OK && dcodec == 0x40000004);
+    CHECK(EpiAfeSetClock(&s.apr, EPI_AFE_CLK_TX_CORE_MCLK, EPI_SPACEWAR_MIC_CLK_HZ) == EPI_APR_OK);
+    CHECK(EpiAfeSetClock(&s.apr, EPI_AFE_CLK_TX_CORE_NPL_MCLK, EPI_SPACEWAR_MIC_CLK_HZ) == EPI_APR_OK && s.glink.dsp.LpassOn());
+    CHECK(EpiAfeConfigCodecDma(&s.apr, port, &fmt, fmt.Channels == 2 ? EPI_SPACEWAR_MIC_MASK_STEREO : EPI_SPACEWAR_MIC_MASK_MONO) == EPI_APR_OK);
+    CHECK(EpiAfePortStart(&s.apr, port) == EPI_APR_OK);
+    CHECK(EpiAsmOpenRead(&s.apr, 2, 1, 16) == EPI_APR_OK && EpiAsmSetPcmEncoder(&s.apr, 2, 1, &fmt) == EPI_APR_OK);
+    EPI_ASM_MAP_REGION region = {(UINT32)dspBase, (UINT32)(dspBase >> 32), 0x10000};
+    CHECK(EpiAsmMapRegions(&s.apr, &region, 1, &handle) == EPI_APR_OK && handle);
+    UINT16 copp = 0;
+    CHECK((admV8 ? EpiAdmOpenV8(&s.apr, port, &fmt, EPI_ADM_TOPOLOGY_NULL_COPP, &copp, EPI_ADM_PATH_LIVE_REC)
+                 : EpiAdmOpen(&s.apr, port, &fmt, EPI_ADM_TOPOLOGY_NULL_COPP, &copp, EPI_ADM_PATH_LIVE_REC)) == EPI_APR_OK);
+    CHECK(copp == (admV8 ? 8 : 7) && EpiAdmMatrixMap(&s.apr, 2, &copp, 1, EPI_ADM_MATRIX_ID_AUDIO_TX) == EPI_APR_OK);
+    s.apr.SetReadDone([](void*, UINT8 session, UINT32 token, const EPI_ASM_EVENT_READ_DONE_V2* e)
+    {
+        std::lock_guard<std::mutex> l(m);
+        CHECK(session == 2 && token == got.size() && e->SeqId == token);
+        got.push_back(*e);
+        cv.notify_all();
+    }, nullptr);
+    for (UINT32 i = 0; i < 4; i++) CHECK(EpiAsmRead(&s.apr, 2, 1, handle, dspBase + i * 0x1000, bytes, i) == EPI_APR_OK);
+    CHECK(EpiAsmRun(&s.apr, 2, 1) == EPI_APR_OK);
+    {
+        std::unique_lock<std::mutex> l(m);
+        CHECK(cv.wait_for(l, std::chrono::seconds(5), [&] { return got.size() == 4; }));
+        for (UINT32 i = 0; i < got.size(); i++)
+            CHECK(!got[i].Status && got[i].AddrLsw == (UINT32)dspBase + i * 0x1000 && got[i].AddrMsw == 1 && got[i].MemMapHandle == handle &&
+                  got[i].EncodedBytes == bytes && !got[i].Offset && got[i].TimeLsw == got[0].TimeLsw + i * 10000 && got[i].Flags >> 31 && got[i].NumFrames == 480);
+    }
+    CHECK(EpiAsmClose(&s.apr, 2, 1) == EPI_APR_OK && EpiAsmUnmapRegions(&s.apr, handle) == EPI_APR_OK && EpiAdmClose(&s.apr, port, copp) == EPI_APR_OK);
+    CHECK(EpiAfePortStop(&s.apr, port) == EPI_APR_OK);
+    CHECK(EpiAfeSetClock(&s.apr, EPI_AFE_CLK_TX_CORE_NPL_MCLK, 0) == EPI_APR_OK && EpiAfeSetClock(&s.apr, EPI_AFE_CLK_TX_CORE_MCLK, 0) == EPI_APR_OK);
+    CHECK(EpiAfeDevoteHw(&s.apr, EPI_AFE_HW_BLOCK_DCODEC, dcodec) == EPI_APR_OK && EpiAfeDevoteHw(&s.apr, EPI_AFE_HW_BLOCK_MACRO, macro) == EPI_APR_OK);
+    CHECK(s.glink.dsp.Clean() && !s.apr.Stats.RxUnmatched && !s.apr.Stats.RxMalformed);
+}
+
+static void TestCapture()
+{
+    Stack s;
+    CHECK(s.Start());
+    Capture(s, {48000, 1, 16}, false);
+    Capture(s, {48000, 2, 16}, true);
+    Playback(s, EPI_SPACEWAR_SPK_FORMAT, true);         // the other direction is not affected
+    printf("  %zu DSP commands\n", s.glink.dsp.log.size());
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -953,6 +1255,45 @@ static void TestEngine()
         l.Reply(Rsp(7, EPI_APR_BASIC_RSP_RESULT, 4, W().u32(0x10DAB).u32(2).b, 0x101));     // refused
         l.Reply(Rsp(7, 0x10D99, 5, W().u32(0).u32(0).b, 0x101, 0));                         // too short
         CHECK(got.size() == 1 && got[0].first == 4 && got[0].second == 2 && l.apr.Stats.RxMalformed == 1);
+    }
+    {
+        Loop l;                             // read completions
+        static std::vector<EPI_ASM_EVENT_READ_DONE_V2> got;
+        static std::vector<UINT32> tokens;
+        got.clear();
+        tokens.clear();
+        const Bytes event = W().u32(1).u32(2).u32(3).u32(4).u32(5).u32(6).u32(7).u32(8).u32(9).u32(10).u32(11).b;
+        l.Reply(Rsp(7, 0x10D9A, 1, event, 0x201, 0));                                       // nobody listens yet
+        l.apr.SetReadDone([](void*, UINT8 session, UINT32 tok, const EPI_ASM_EVENT_READ_DONE_V2* e) {
+            CHECK(session == 2); tokens.push_back(tok); got.push_back(*e); }, nullptr);
+        l.Reply(Rsp(7, EPI_APR_BASIC_RSP_RESULT, 3, W().u32(0x10DAC).u32(0).b, 0x201));     // acknowledgement only
+        CHECK(got.empty());
+        l.Reply(Rsp(7, EPI_APR_BASIC_RSP_RESULT, 4, W().u32(0x10DAC).u32(2).b, 0x201));     // refused
+        CHECK(got.size() == 1 && tokens[0] == 4 && got[0].Status == 2 && !got[0].EncodedBytes);
+        l.Reply(Rsp(7, 0x10D9A, 5, event, 0x201, 0));
+        CHECK(got.size() == 2 && tokens[1] == 5 && !memcmp(&got[1], event.data(), 44) && got[1].EncodedBytes == 5 && got[1].Offset == 6 &&
+              got[1].SeqId == 11 && !l.apr.Stats.RxMalformed);
+        for (size_t size : {0u, 4u, 40u, 43u, 48u})                                           // any other size
+        {
+            Bytes x = event;
+            x.resize(size);
+            l.Reply(Rsp(7, 0x10D9A, 6, x, 0x201, 0));
+        }
+        CHECK(got.size() == 2 && l.apr.Stats.RxMalformed == 5);
+    }
+    {
+        Loop l;                             // votes
+        UINT32 handle = 77;
+        Bytes payload;
+        l.onSend = [&](const Bytes& b) { l.Reply(Rsp(4, 0x100F5, U32(b.data() + 12), payload)); };
+        payload = W().u32(0).b;                 CHECK(EpiAfeVoteHw(&l.apr, 3, &handle) == EPI_APR_BAD_RESPONSE && handle == 0);
+        payload = W().u16(1).b;                 CHECK(EpiAfeVoteHw(&l.apr, 3, &handle) == EPI_APR_BAD_RESPONSE && handle == 0);
+        payload = W().u32(9).b;                 CHECK(EpiAfeVoteHw(&l.apr, 3, &handle) == EPI_APR_OK && handle == 9);
+        const size_t before = l.sent.size();
+        CHECK(EpiAfeDevoteHw(&l.apr, 3, 0) == EPI_APR_INVALID_PARAM && l.sent.size() == before);
+        l.onSend = [&](const Bytes& b) { l.Reply(MockDsp::Basic(b.data(), 3)); };
+        CHECK(EpiAfeVoteHw(&l.apr, 3, &handle) == EPI_APR_DSP_ERROR && handle == 0);
+        CHECK(EpiAfeDevoteHw(&l.apr, 3, 9) == EPI_APR_DSP_ERROR);
     }
 }
 
@@ -1110,6 +1451,7 @@ int main(int argc, char** argv)
     setvbuf(stdout, nullptr, _IONBF, 0);
     static const struct { const char* name; void (*fn)(); } tests[] = {
         {"packet builders", TestBuilders},  {"parsers", TestParsers},     {"playback round trip", TestRoundTrip},
+        {"capture round trip", TestCapture},
         {"transaction engine", TestEngine}, {"GLINK client", TestClient}, {"restart stress", TestStress},
     };
     for (auto& t : tests)

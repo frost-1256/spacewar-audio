@@ -2,8 +2,8 @@
  *
  * Interface between EpiAudioProbe.sys and epiaudioprobe.exe (Akatsuki Project).
  *
- * Every request is METHOD_BUFFERED and fills one fixed structure. Only
- * IOCTL_EPIAUDIO_PLAY_TONE takes input.
+ * Every request is METHOD_BUFFERED and fills one fixed structure, which the samples
+ * follow for IOCTL_EPIAUDIO_MIC_RECORD. Requests that take input say so below.
  * The request itself succeeds whenever the test ran; Header.Overall holds the
  * result of the test, because a failed request would not return its data.
  *
@@ -25,14 +25,22 @@
 #define IOCTL_EPIAUDIO_CHECK_SMMU       EPIAP_CTL(4)    /* out: EPIAP_SMMU_RESULT; reads only */
 #define IOCTL_EPIAUDIO_PLAY_TONE        EPIAP_CTL(5)    /* in: EPIAP_TONE_INPUT, out: EPIAP_TONE_RESULT */
 
+/* The microphones, in the order of WCD938X_MIC_SPEC.md, section 8. Each one needs a clean run of the one before. */
+#define IOCTL_EPIAUDIO_MIC_POWER        EPIAP_CTL(6)    /* out: EPIAP_MIC_POWER_RESULT; no ADSP, no LPASS, reads only */
+#define IOCTL_EPIAUDIO_MIC_VOTE         EPIAP_CTL(7)    /* out: EPIAP_MIC_VOTE_RESULT; ADSP commands only */
+#define IOCTL_EPIAUDIO_MIC_REGS         EPIAP_CTL(8)    /* out: EPIAP_MIC_REGS_RESULT; LPASS reads */
+#define IOCTL_EPIAUDIO_MIC_SWR          EPIAP_CTL(9)    /* in: EPIAP_MIC_BUS_INPUT, out: EPIAP_MIC_BUS_RESULT */
+#define IOCTL_EPIAUDIO_MIC_CODEC        EPIAP_CTL(10)   /* the same */
+#define IOCTL_EPIAUDIO_MIC_RECORD       EPIAP_CTL(11)   /* in: EPIAP_MIC_RECORD_INPUT, out: EPIAP_MIC_RECORD_RESULT + samples */
+
 #define EPIAP_MAGIC             0x50414550u     /* 'PEAP' */
-#define EPIAP_VERSION           2u
+#define EPIAP_VERSION           4u
 
 typedef struct _EPIAP_HEADER
 {
     UINT32 Magic;
     UINT32 Version;
-    UINT32 Size;                /* of the whole result structure */
+    UINT32 Size;                /* of the whole result, with the samples of a recording */
     INT32  Overall;             /* NTSTATUS: the first thing that went wrong, or 0 */
     UINT32 Pinned;              /* GLINK has not confirmed a close: the driver refuses to unload */
     UINT32 ElapsedUs;
@@ -41,7 +49,7 @@ typedef struct _EPIAP_HEADER
 typedef struct _EPIAP_STEP
 {
     UINT32 Ran;                 /* 0: the step was not reached and the rest is void */
-    INT32  Code;                /* NTSTATUS, EPI_APR_STATUS, TfaStatus or I2cStatus, as noted at the field */
+    INT32  Code;                /* NTSTATUS, EPI_APR_STATUS, TfaStatus, I2cStatus or LpassStatus, as noted at the field */
     UINT32 DspStatus;           /* APR steps: status in the last basic result of the ADSP */
     UINT32 ElapsedUs;
 } EPIAP_STEP;
@@ -316,6 +324,229 @@ typedef struct _EPIAP_TONE_RESULT
     UINT32 Sd1Edges;            /* level changes of GPIO99 in the middle of the tone */
     EPIAP_PAD TonePads[4];
 } EPIAP_TONE_RESULT;
+
+/* ---------------------------------------------------------------------------------------------
+ * Microphones
+ * --------------------------------------------------------------------------------------------- */
+
+/* One LDO of PM7325 (SPMI slave 1), read only. */
+#define EPIAP_RAIL_UNKNOWN      0u          /* no answer, or not an LDO page: says nothing about the rail */
+#define EPIAP_RAIL_OFF          1u
+#define EPIAP_RAIL_ON           2u
+typedef struct _EPIAP_RAIL
+{
+    UINT32     Page;            /* 0xD100: L17, 0xD200: L18 */
+    EPIAP_STEP Read;            /* NTSTATUS of the first read that failed */
+    UINT32     Type, Subtype;   /* the rest is valid only with Type 0x04 */
+    UINT32     Status1;
+    UINT32     Millivolts;
+    UINT32     EnCtl;           /* bit 7: on */
+    UINT32     State;           /* EPIAP_RAIL_* */
+} EPIAP_RAIL;
+
+typedef struct _EPIAP_MIC_POWER_RESULT
+{
+    EPIAP_HEADER Header;        /* Overall: STATUS_DEVICE_POWER_FAILURE when L18 is off; an unknown rail is no failure */
+    EPIAP_STEP   MapPin;        /* NTSTATUS */
+    EPIAP_PINREG ResetPin;      /* GPIO83; IO bit 1 = 1: the codec runs */
+    EPIAP_STEP   OpenSpmi;      /* NTSTATUS */
+    EPIAP_RAIL   Rail[2];       /* L17 (not needed here), L18 (needed) */
+} EPIAP_MIC_POWER_RESULT;
+
+/* Votes and clocks. All steps EPI_APR_STATUS. */
+#define EPIAP_VOTE_MACRO        1u
+#define EPIAP_VOTE_DCODEC       2u
+typedef struct _EPIAP_MIC_VOTES
+{
+    EPIAP_STEP Query;
+    UINT32 Major, Minor, AsmVersion, AdmVersion;
+    EPIAP_STEP VoteMacro;       /* block 3 */
+    EPIAP_STEP VoteDcodec;      /* block 4 */
+    EPIAP_STEP Mclk;            /* 0x30C, 19.2 MHz */
+    EPIAP_STEP Npl;             /* 0x30D, 19.2 MHz */
+    EPIAP_STEP NplOff;
+    EPIAP_STEP MclkOff;
+    EPIAP_STEP DevoteDcodec;
+    EPIAP_STEP DevoteMacro;
+    UINT32 HandleMacro, HandleDcodec;
+    UINT32 HeldUs;
+    UINT32 VotesLeft;           /* EPIAP_VOTE_*: the ADSP may still hold it, because the release did not succeed */
+} EPIAP_MIC_VOTES;
+
+typedef struct _EPIAP_MIC_VOTE_RESULT
+{
+    EPIAP_HEADER    Header;
+    EPIAP_GLINK     Glink;
+    EPIAP_MIC_VOTES Votes;
+} EPIAP_MIC_VOTE_RESULT;
+
+/* %SystemRoot%\Temp\EpiAudioProbe.log: one line, written through to the disk, before each
+ * new register block. After a crash its last line names the block. */
+typedef struct _EPIAP_MIC_LOG
+{
+    INT32  Status;              /* NTSTATUS of the first problem; the test runs without the log then */
+    UINT32 Lines;
+} EPIAP_MIC_LOG;
+
+#define EPIAP_MIC_REG_COUNT     14
+typedef struct _EPIAP_MIC_REG
+{
+    UINT32 Address;
+    UINT32 Mask, Expected;      /* the bits that the specification predicts */
+    UINT32 Value;
+    UINT32 Read;                /* 0: not reached */
+} EPIAP_MIC_REG;
+
+typedef struct _EPIAP_MIC_REGS_RESULT
+{
+    EPIAP_HEADER    Header;
+    EPIAP_GLINK     Glink;
+    EPIAP_MIC_VOTES Votes;
+    EPIAP_MIC_LOG   Log;
+    EPIAP_STEP      Map;        /* NTSTATUS */
+    EPIAP_STEP      Read;       /* LpassStatus: blocked values and a wrong version end the test */
+    UINT32          Unexpected; /* bit n: Regs[n] differs from Expected */
+    EPIAP_MIC_REG   Regs[EPIAP_MIC_REG_COUNT];
+} EPIAP_MIC_REGS_RESULT;
+
+#define EPIAP_MIC_FIFO_CPU0     0x1u        /* the other SoundWire command FIFO: only if the codec enumerates but never answers */
+typedef struct _EPIAP_MIC_BUS_INPUT { UINT32 Flags; } EPIAP_MIC_BUS_INPUT;
+
+/* Codec registers between the microphone pins and the SoundWire ports. */
+#define EPIAP_MIC_PATH_REGS     16u
+#define EPIAP_MIC_PATH_REG_LIST { 0x3001, 0x300E, 0x300F, 0x3011, 0x3022, 0x3025, 0x3026, 0x3103, \
+                                  0x3127, 0x3408, 0x3409, 0x3410, 0x3411, 0x3457, 0x345A, 0x345B }
+
+/* SoundWire master, codec and TX macro. Steps are LpassStatus unless noted. */
+typedef struct _EPIAP_MIC_HW
+{
+    EPIAP_STEP MapRegs;         /* NTSTATUS */
+    EPIAP_STEP Version;         /* VA macro */
+    EPIAP_STEP Pins;            /* LPI pins 0, 1, 2, 14 and slew */
+    EPIAP_STEP Clocks;          /* TX macro */
+    EPIAP_STEP Identify;        /* SoundWire master, reads only */
+    EPIAP_STEP MapReset;        /* NTSTATUS: GPIO83 */
+    EPIAP_STEP ResetLow;
+    EPIAP_STEP Gate;            /* clock gating of the SoundWire master off */
+    EPIAP_STEP SwrStart;
+    EPIAP_STEP ResetHigh;
+    EPIAP_STEP Enumerate;
+    EPIAP_STEP ReadId;
+    EPIAP_STEP CodecInit;
+    EPIAP_STEP Bias;
+    EPIAP_STEP Converters;
+    EPIAP_STEP Decimators;
+    EPIAP_STEP Ports;
+    EPIAP_STEP Unmute;
+    EPIAP_STEP HighPass;
+    EPIAP_STEP BusCheck;        /* SoundWire error bits since Ports */
+
+    EPIAP_STEP PortsOff;        /* the way back; every step runs whatever happened to the others */
+    EPIAP_STEP AnalogOff;
+    EPIAP_STEP ResetHeld;
+    EPIAP_STEP LpassOff;        /* macro clocks, pins and all other registers as before */
+
+    UINT32 VaId0, VaId1;        /* 01, 0F */
+    UINT32 SwrVersion, SwrParams, SwrLink, SwrInterrupts, SwrSlaves;
+    UINT32 SwrIdLow[6], SwrIdHigh[6];
+    UINT32 SwrCommands, SwrReadRetries;
+    UINT32 Device;              /* number of the codec on the bus, 0: not found */
+    UINT32 IdReads, IdMismatches;
+    UINT32 Id[5];               /* 0x3401..0x3404, 0x34B0 */
+    UINT32 Bias1, Bias3, Bias4; /* 0x3022, 0x3025, 0x3026: 0x63 when on */
+    UINT32 PathRegs[EPIAP_MIC_PATH_REGS];   /* rec: codec registers read while recording, in the order of EPIAP_MIC_PATH_REG_LIST */
+    UINT32 PathRegsRead;        /* how many of them are valid */
+    EPIAP_PINREG ResetBefore, ResetActive, ResetAfter;
+} EPIAP_MIC_HW;
+
+typedef struct _EPIAP_MIC_BUS_RESULT        /* micswr and miccodec */
+{
+    EPIAP_HEADER    Header;
+    UINT32          Flags;
+    EPIAP_GLINK     Glink;
+    EPIAP_MIC_VOTES Votes;
+    EPIAP_MIC_LOG   Log;
+    EPIAP_MIC_HW    Hw;
+} EPIAP_MIC_BUS_RESULT;
+
+#define EPIAP_MIC_RATE          48000u
+#define EPIAP_MIC_MIN_MS        100u
+#define EPIAP_MIC_MAX_MS        5000u
+#define EPIAP_MIC_DEFAULT_MS    3000u
+#define EPIAP_MIC_MAX_GAIN      20u         /* 1.5 dB per step */
+#define EPIAP_MIC_DEFAULT_GAIN  6u
+typedef struct _EPIAP_MIC_RECORD_INPUT
+{
+    UINT32 DurationMs;          /* 0: default; otherwise limited to EPIAP_MIC_MIN_MS..EPIAP_MIC_MAX_MS */
+    UINT32 Channels;            /* 1 or 2 */
+    UINT32 Gain;                /* converter gain, 0..EPIAP_MIC_MAX_GAIN */
+    UINT32 Flags;               /* EPIAP_MIC_FIFO_CPU0 */
+    UINT32 Input[2];            /* AMIC number for left (or mono) and right: 1, 3 or 5, not the same twice */
+} EPIAP_MIC_RECORD_INPUT;
+
+typedef struct _EPIAP_MIC_RECORD_RESULT
+{
+    EPIAP_HEADER Header;
+    UINT32 DurationMs, Channels, Gain, Flags;   /* the values that were used */
+    UINT32 Input[2];                            /* Input[1] is 0 for one channel */
+
+    EPIAP_SMMU SmmuBefore;      /* before anything else; not safe: nothing was sent or switched on */
+    EPIAP_SMMU SmmuAtMap;       /* right before the map command */
+    EPIAP_SMMU SmmuMapped;      /* right after it */
+    EPIAP_SMMU SmmuFirstWrite;  /* the ADSP has returned the first buffer */
+    EPIAP_SMMU SmmuAfter;       /* after the teardown */
+
+    EPIAP_STEP Alloc;           /* NTSTATUS */
+    UINT32 BufferBytes;         /* what the ADSP may write to, without the guard pages */
+    UINT32 BufferKept;          /* the ADSP may still use the buffer, so it is never freed */
+    UINT64 BufferPa;
+    UINT64 DspAddress;          /* BufferPa | 1 << 32 */
+
+    EPIAP_GLINK     Glink;
+    EPIAP_MIC_VOTES Votes;
+    EPIAP_MIC_LOG   Log;
+    EPIAP_MIC_HW    Hw;
+
+    EPIAP_STEP PortConfig;      /* EPI_APR_STATUS, like the rest except Stream */
+    EPIAP_STEP PortStart;
+    EPIAP_STEP AsmOpen;
+    EPIAP_STEP AsmEncoder;
+    EPIAP_STEP AsmMap;
+    EPIAP_STEP AdmOpenV5;
+    EPIAP_STEP AdmOpenV8;       /* only when the ADSP refuses V5 */
+    EPIAP_STEP AdmMatrix;
+    EPIAP_STEP AsmRun;
+    EPIAP_STEP Stream;          /* NTSTATUS */
+    EPIAP_STEP AsmClose;
+    EPIAP_STEP AsmUnmap;
+    EPIAP_STEP AdmClose;
+    EPIAP_STEP PortStop;
+    UINT32 MapHandle;
+    UINT32 CoppId;
+
+    /* The buffer is filled with 0xA5 before the ADSP gets it, and again before each reuse. */
+    UINT32 Untouched;           /* periods returned as done that still held only the fill pattern: the write was lost */
+    UINT32 SlackDamaged;        /* periods with changes behind their end */
+    UINT32 GuardDamaged;        /* the pages around the buffer were changed */
+
+    UINT32 PeriodFrames;        /* 480: 10 ms */
+    UINT32 PeriodBytes;
+    UINT32 PeriodsQueued;       /* ASM_DATA_CMD_READ_V2 */
+    UINT32 PeriodsDone;         /* ASM_DATA_EVENT_READ_DONE_V2, in order and valid */
+    UINT32 PeriodsSkipped;      /* before the filters had settled; not part of the samples */
+    UINT32 PeriodsShort;        /* less than PeriodBytes */
+    UINT32 ReadErrors;
+    UINT32 LastReadStatus;
+    UINT32 FirstDoneUs;         /* from RUN to the first READ_DONE */
+    UINT32 ShortestGapUs;       /* between two READ_DONE */
+    UINT32 LongestGapUs;
+    UINT32 TimeJumps;           /* the ADSP time stamps do not advance by one period: samples were lost */
+    UINT32 StreamUs;
+
+    UINT32 PcmOffset;           /* sizeof(EPIAP_MIC_RECORD_RESULT) */
+    UINT32 PcmBytes;            /* 48 kHz, S16_LE, interleaved */
+} EPIAP_MIC_RECORD_RESULT;
+#define EPIAP_MIC_PCM_BYTES(ms, channels)   ((ms) * (EPIAP_MIC_RATE / 1000u) * 2u * (channels))
 
 /* Same layout in the ARM64 driver and the ARM64 program. */
 static_assert(sizeof(EPIAP_HEADER) == 24, "EPIAP_HEADER");

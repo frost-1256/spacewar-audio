@@ -14,6 +14,19 @@
 #undef main
 #undef CHECK
 
+// mic_probe_test.cxx runs on its own clock: delays and busy waits of the probe advance g_skippedUs instead of sleeping.
+// The GLINK client above keeps the real one, because its polls wait for other threads.
+static bool g_fastClock = false;
+static std::atomic<LONGLONG> g_skippedUs{0};
+static std::atomic<LONGLONG> g_stallUs{0};      // busy waits without that clock
+static void ProbeDelay(int mode, BOOLEAN alertable, LARGE_INTEGER* t)
+{
+    CheckPassive();
+    if (g_fastClock) g_skippedUs += (LONGLONG)ToMs(t) * 1000;
+    else KeDelayExecutionThread(mode, alertable, t);
+}
+#define KeDelayExecutionThread ProbeDelay
+
 // Declared first: the kernel part of epi_tlmm_i2c.hxx uses them.
 #define _WDMDDK_
 typedef LARGE_INTEGER PHYSICAL_ADDRESS;
@@ -94,6 +107,7 @@ static LARGE_INTEGER KeQueryPerformanceCounter(LARGE_INTEGER* frequency)
     LARGE_INTEGER now;
     QueryPerformanceFrequency(frequency);
     QueryPerformanceCounter(&now);
+    now.QuadPart += g_skippedUs * frequency->QuadPart / 1000000;
     return now;
 }
 
@@ -104,16 +118,74 @@ static LONG g_priority = 8;
 static void* KeGetCurrentThread() { return nullptr; }
 static KPRIORITY KeSetPriorityThread(void*, KPRIORITY priority) { return InterlockedExchange(&g_priority, priority); }
 
+// Files and other drivers. mic_probe_test.cxx fills these in; nothing else opens any.
+#ifndef FILE_OPEN
+#define FILE_OPEN 1
+#define FILE_OPEN_IF 3
+#define FILE_NON_DIRECTORY_FILE 0x40
+#define FILE_SYNCHRONOUS_IO_NONALERT 0x20
+#define FILE_WRITE_THROUGH 0x02
+#endif
+#ifndef OBJ_CASE_INSENSITIVE
+#define OBJ_CASE_INSENSITIVE 0x40
+#endif
+#ifndef FILE_WRITE_TO_END_OF_FILE
+#define FILE_WRITE_TO_END_OF_FILE 0xFFFFFFFF
+#endif
+struct IO_STATUS_BLOCK { NTSTATUS Status; ULONG_PTR Information; };
+struct FileSystem
+{
+    virtual ~FileSystem() {}
+    virtual NTSTATUS Create(HANDLE*, const wchar_t*, ULONG, ULONG, ULONG, ULONG) { return STATUS_OBJECT_NAME_NOT_FOUND; }
+    virtual NTSTATUS Write(HANDLE, const char*, ULONG, const LARGE_INTEGER&) { return STATUS_UNSUCCESSFUL; }
+    virtual NTSTATUS Flush(HANDLE) { return STATUS_UNSUCCESSFUL; }
+    virtual NTSTATUS Control(HANDLE, IO_STATUS_BLOCK*, ULONG, const void*, ULONG, void*, ULONG) { return STATUS_UNSUCCESSFUL; }
+};
+static FileSystem* g_files = nullptr;
+static NTSTATUS ZwCreateFile(HANDLE* file, ULONG access, OBJECT_ATTRIBUTES* attributes, IO_STATUS_BLOCK*, LARGE_INTEGER*, ULONG, ULONG share,
+                             ULONG disposition, ULONG options, void*, ULONG)
+{
+    CheckPassive();
+    *file = nullptr;
+    if ((attributes->flags & OBJ_KERNEL_HANDLE) == 0) g_failures++;
+    return g_files ? g_files->Create(file, ((const UNICODE_STRING*)attributes->name)->Buffer, access, share, disposition, options) : STATUS_OBJECT_NAME_NOT_FOUND;
+}
+static NTSTATUS ZwWriteFile(HANDLE file, HANDLE, void*, void*, IO_STATUS_BLOCK*, const void* data, ULONG size, LARGE_INTEGER* at, ULONG*)
+{
+    CheckPassive();
+    return g_files->Write(file, (const char*)data, size, *at);
+}
+static NTSTATUS ZwFlushBuffersFile(HANDLE file, IO_STATUS_BLOCK*) { CheckPassive(); return g_files->Flush(file); }
+static NTSTATUS ZwDeviceIoControlFile(HANDLE file, HANDLE, void*, void*, IO_STATUS_BLOCK* iosb, ULONG code, const void* in, ULONG inSize, void* out,
+                                      ULONG outSize)
+{
+    CheckPassive();
+    return g_files->Control(file, iosb, code, in, inSize, out, outSize);
+}
+
 // Contiguous memory: one block at a physical address that the test chooses.
 enum MEMORY_CACHING_TYPE { MmWriteCombined = 2 };
 static const UINT64 kGoodPa = 0x9ABC0000;
 static UINT64 g_contigPa = kGoodPa;
 static UINT8* g_contig = nullptr;
+static size_t g_contigSize = 0;
+// duplex_capture_test.cxx needs the buffer of the speaker (64 KiB) and of the microphones (72 KiB) at the same time.
+static bool g_contigDual = false;
+static const UINT64 kMicPa = 0x9BCD0000;
+static UINT64 g_contigMicPa = kMicPa;
+static UINT8* g_contigMic = nullptr;
 static void* MmAllocateContiguousMemorySpecifyCache(size_t size, PHYSICAL_ADDRESS low, PHYSICAL_ADDRESS high,
                                                     PHYSICAL_ADDRESS boundary, MEMORY_CACHING_TYPE)
 {
-    if (g_contig || size != 0x10000 || low.QuadPart || high.QuadPart != 0xFFFFFFFF || boundary.QuadPart) g_failures++;
+    if (g_contigDual && size == 0x12000)
+    {
+        if (g_contigMic || low.QuadPart || high.QuadPart != 0xFFFFFFFF || boundary.QuadPart) g_failures++;
+        if (!g_contigMicPa) return nullptr;
+        return g_contigMic = (UINT8*)memset(malloc(size), 0x5A, size);
+    }
+    if (g_contig || (size != 0x10000 && size != 0x12000) || low.QuadPart || high.QuadPart != 0xFFFFFFFF || boundary.QuadPart) g_failures++;
     if (!g_contigPa) return nullptr;
+    g_contigSize = size;
     g_contig = (UINT8*)malloc(size);
     memset(g_contig, 0x5A, size);
     return g_contig;
@@ -121,12 +193,19 @@ static void* MmAllocateContiguousMemorySpecifyCache(size_t size, PHYSICAL_ADDRES
 static PHYSICAL_ADDRESS MmGetPhysicalAddress(void* p)
 {
     PHYSICAL_ADDRESS pa;
-    pa.QuadPart = p == g_contig ? (LONGLONG)g_contigPa : 0;
+    pa.QuadPart = !p ? 0 : p == g_contig ? (LONGLONG)g_contigPa : p == g_contigMic ? (LONGLONG)g_contigMicPa : 0;
     return pa;
 }
 static void MmFreeContiguousMemorySpecifyCache(void* p, size_t size, MEMORY_CACHING_TYPE)
 {
-    if (p != g_contig || size != 0x10000) g_failures++;
+    if (p && p == g_contigMic)
+    {
+        if (size != 0x12000) g_failures++;
+        free(g_contigMic);
+        g_contigMic = nullptr;
+        return;
+    }
+    if (p != g_contig || size != g_contigSize) g_failures++;
     free(g_contig);
     g_contig = nullptr;
 }
@@ -142,7 +221,7 @@ struct Phone
 {
     Rig I2c{0x001, 0};                          // GPIO8/9
     std::map<UINT32, UINT32> Pins;              // GPIO97..101
-    int Mapped = 0;
+    std::atomic<int> Mapped{0};
     bool PllWorks = true;
     bool TopFitted = true, BottomFitted = true;
     int Resets = 0;
@@ -152,7 +231,7 @@ struct Phone
     bool AmpStoppedLate = false;                // AMPE cleared after the stream was closed
     size_t AmpOnAt = 0, AmpOffAt = 0;           // ADSP commands before the last change of AMPE
     std::map<UINT32, UINT32> Smmu;
-    int SmmuPages = 0, SmmuChecks = 0;
+    std::atomic<int> SmmuPages{0}, SmmuChecks{0};       // both pump threads check
     std::function<void(int)> OnSmmuCheck;       // before the n-th check, from 1
 
     std::vector<int32_t> Pcm;                   // what the ADSP read, interleaved
@@ -266,10 +345,24 @@ struct Phone
 };
 static Phone* g_phone = nullptr;
 
+// More registers, for mic_probe_test.cxx.
+struct ExtraMmio
+{
+    virtual ~ExtraMmio() {}
+    virtual bool Owns(UINT64 address) = 0;
+    virtual bool Map(UINT64 address, size_t size, ULONG protect) = 0;
+    virtual void Unmap(UINT64 address, size_t size) = 0;
+    virtual UINT32 Read(UINT64 address) = 0;
+    virtual void Write(UINT64 address, UINT32 value) = 0;
+};
+static ExtraMmio* g_extra = nullptr;
+
 static const ULONG_PTR kFakeBase = (ULONG_PTR)0x700000000000ull;
 static bool IsSmmu(UINT64 address) { return address >= 0x15000000 && address < 0x15100000; }
 static void* MmMapIoSpaceEx(PHYSICAL_ADDRESS address, size_t size, ULONG protect)
 {
+    if (g_extra && g_extra->Owns((UINT64)address.QuadPart))
+        return g_extra->Map((UINT64)address.QuadPart, size, protect) ? (void*)(kFakeBase + (ULONG_PTR)address.QuadPart) : nullptr;
     if (IsSmmu((UINT64)address.QuadPart))
     {
         CHECK(protect == (PAGE_READONLY | PAGE_NOCACHE) && size == 0x1000);
@@ -289,12 +382,14 @@ static void* MmMapIoSpaceEx(PHYSICAL_ADDRESS address, size_t size, ULONG protect
 }
 static void MmUnmapIoSpace(void* base, size_t size)
 {
+    if (g_extra && g_extra->Owns((ULONG_PTR)base - kFakeBase)) { g_extra->Unmap((ULONG_PTR)base - kFakeBase, size); return; }
     if (IsSmmu((ULONG_PTR)base - kFakeBase)) { CHECK(size == 0x1000); g_phone->SmmuPages--; return; }
     CHECK(((ULONG_PTR)base == kFakeBase + 0x0F108000 && size == 0x2000) || ((ULONG_PTR)base == kFakeBase + 0x0F161000 && size == 0x5000));
     g_phone->Mapped--;
 }
 static ULONG READ_REGISTER_ULONG(volatile ULONG* reg)
 {
+    if (g_extra && g_extra->Owns((ULONG_PTR)reg - kFakeBase)) return g_extra->Read((ULONG_PTR)reg - kFakeBase);
     if (IsSmmu((ULONG_PTR)reg - kFakeBase))
     {
         const UINT32 offset = (UINT32)((ULONG_PTR)reg - kFakeBase - 0x15000000);
@@ -306,10 +401,11 @@ static ULONG READ_REGISTER_ULONG(volatile ULONG* reg)
 }
 static void WRITE_REGISTER_ULONG(volatile ULONG* reg, ULONG value)
 {
+    if (g_extra && g_extra->Owns((ULONG_PTR)reg - kFakeBase)) { g_extra->Write((ULONG_PTR)reg - kFakeBase, value); return; }
     CHECK(g_phone->Mapped == 2);
     g_phone->Write((UINT32)((ULONG_PTR)reg - kFakeBase - 0x0F100000), value);
 }
-static void KeStallExecutionProcessor(ULONG us) { g_phone->I2c.D.StallUs(us); }
+static void KeStallExecutionProcessor(ULONG us) { (g_fastClock ? g_skippedUs : g_stallUs) += us; g_phone->I2c.D.StallUs(us); }
 
 // The driver's own interface reference. The mock provider only knows one link callback, the
 // one of the client, so keep the driver's apart.
@@ -816,7 +912,9 @@ static void TestToneStreamFailures()
         std::thread crash([&] { while (pacer.Limit > 0) Sleep(1); f.M.LinkDown(); });
         CHECK(Tone(EPIAP_TONE_RECEIVER, 400) == STATUS_SUCCESS && !NT_SUCCESS(tone.Header.Overall) && tone.Glink.Disconnects == 1);
         crash.join();
-        CHECK(tone.Stream.Code == STATUS_DEVICE_NOT_CONNECTED && tone.Stream.ElapsedUs < 1000000 && TakeKept() && f.Quiet());
+        // The second code: the connection broke while the driver was sending the next buffer.
+        CHECK(tone.Stream.Code == STATUS_DEVICE_NOT_CONNECTED || (tone.Stream.Code == STATUS_IO_DEVICE_ERROR && tone.PeriodsWritten < 11));
+        CHECK(tone.Stream.ElapsedUs < 1000000 && TakeKept() && f.Quiet());
         f.M.LinkUp();
         f.M.Sync();
     }

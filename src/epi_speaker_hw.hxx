@@ -1,20 +1,18 @@
 // SPDX-License-Identifier: MIT
 //
-// The speaker path of the Nothing Phone (1) as an ISpeakerHw: GLINK/APR to the ADSP,
+// The speaker path of the Nothing Phone (1) as an ISpeakerHw: APR to the ADSP (AprHub),
 // PRIMARY_MI2S_RX, two TFA9873 and the shared sample buffer. The order of the steps is
 // the one that EpiAudioProbe.sys ("tone") has run on the phone.
 //
-// Between Stop() and the next Start() no GLINK channel is open, no register is mapped
-// and all pins are back in the state they were found in. The exceptions are a GLINK
-// close that is never confirmed (see Release) and a sample buffer that the ADSP did
-// not give back (never freed).
+// Between Stop() and the next Start() it does not use the hub, no register is mapped and
+// all pins are back in the state they were found in. The exception is a sample buffer
+// that the ADSP did not give back (never freed).
 //
 // Kernel primitives only, so the host tests can run it on their shim. The object must
 // live in non-paged memory.
 #pragma once
+#include "epi_apr_hub.hxx"
 #include "epi_audio_engine.hxx"
-#include "epi_glink.hxx"
-#include "epi_q6apr.hxx"
 #include "epi_smmu.hxx"
 #include "epi_tfa9873.hxx"
 #include "epi_tlmm_audio.hxx"
@@ -48,17 +46,17 @@ struct HwDiag {
     UINT32 LastWriteStatus;
     UINT64 BufferPa;
     LONG KeptBuffers;
-    NTSTATUS Release;       // of the last GLINK close
+    NTSTATUS Release;       // of the hub: STATUS_DEVICE_BUSY when GLINK did not confirm a close
 };
 
-class SpeakerHw final : public ISpeakerHw {
+class SpeakerHw final : public ISpeakerHw, private AprUser {
 public:
     SpeakerHw() : pins_(mmio_), i2c_(mmio_, delay_), bus_(i2c_, pins_, delay_) {}
     SpeakerHw(const SpeakerHw&) = delete;
     SpeakerHw& operator=(const SpeakerHw&) = delete;
 
     // `wake` is set whenever Completed() or Health() may have changed.
-    void Init(KEVENT* wake) { wake_ = wake; }
+    void Init(KEVENT* wake, AprHub* hub) { wake_ = wake; hub_ = hub; }
 
     HwStatus Start(const HwStart& start, const volatile LONG* abort) override;
     INT32* Slot(UINT32 sequence) override;
@@ -67,17 +65,13 @@ public:
     HwStatus Health() override;
     void Stop() override;
 
-    // After Stop(). STATUS_SUCCESS: GLINK holds no pointer into this object or the driver
-    // image any more. STATUS_DEVICE_BUSY: it still does, so neither may go away; call
-    // again later. Start() does this too.
-    NTSTATUS Release();
     const HwDiag& Diag() const { return diag_; }
 
 private:
     using Mmio = TlmmProbeMmio;
 
     HwStatus DoStart(const HwStart& start, const volatile LONG* abort);
-    HwStatus OpenGlink(const volatile LONG* abort);
+    HwStatus JoinHub(const volatile LONG* abort);
     HwStatus StartPort();
     HwStatus StartAmps(bool receiver, const volatile LONG* abort);
     HwStatus OpenStream(const volatile LONG* abort);
@@ -88,15 +82,15 @@ private:
     void StopPort();
     void FreeRing();
     bool Apr(HwStep step, EPI_APR_STATUS status);
-    bool Command(void* packet, UINT32 size);        // teardown only
+    bool Command(void* packet, UINT32 size) { return hub_->Command(this, packet, size, &slowDsp_); }   // teardown only
     bool SmmuStill(HwStep step);
     void ResetAmps();
 
-    static void OnReceive(void* context, const void* data, size_t size);
-    static void OnState(void* context, BOOLEAN connected);
-    static void OnWriteDone(void* context, UINT8 session, UINT32 token, UINT64 address, UINT32 status);
+    void OnAprLost() override;
+    void OnWriteDone(UINT32 token, UINT64 address, UINT32 status) override;
 
     KEVENT* wake_ = nullptr;
+    AprHub* hub_ = nullptr;
     KernelDelay delay_;
     Mmio mmio_;
     TlmmAudioPins<Mmio> pins_;
@@ -104,12 +98,8 @@ private:
     TlmmTfaBus<Mmio, KernelDelay> bus_;
     TfaPair amps_;
 
-    EpiGlinkClient client_{};
-    EpiQ6Apr apr_{};
-    bool aprReady_ = false;
-
     // What has to be undone. A command that timed out may have been executed.
-    bool glinkStarted_ = false;
+    bool joined_ = false;
     bool pinsMapped_ = false;
     bool afeConfigured_ = false;
     bool portStarted_ = false;
@@ -128,7 +118,6 @@ private:
     SmmuState smmuBefore_ = {};
 
     // Written at IRQL <= DISPATCH_LEVEL.
-    volatile LONG disconnects_ = 0;
     volatile LONG done_ = 0;
     volatile LONG errors_ = 0;
     volatile LONG lastWriteStatus_ = 0;

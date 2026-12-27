@@ -70,6 +70,7 @@ void EpiGlinkClient::OnLinkState(GLINK_LINK_INFO* Info, void* Priv)
     auto* self = (EpiGlinkClient*)Priv;
     CbGuard guard(self);
     InterlockedExchange(&self->m_LinkUp, Info->LinkState == GLINK_LINK_UP);
+    if (Info->LinkState != GLINK_LINK_UP && self->m_Cfg.OnLost) self->m_Cfg.OnLost(self->m_Cfg.Ctx);
     KeSetEvent(&self->m_WakeEvent, IO_NO_INCREMENT, FALSE);
 }
 
@@ -85,6 +86,7 @@ void EpiGlinkClient::OnChannelState(GLINK_HANDLE, void* Priv, UINT32 Event)
         break;
     case GLINK_EVENT_REMOTE_DISCONNECTED:
         InterlockedExchange(&self->m_NeedClose, 1);
+        if (self->m_Cfg.OnLost) self->m_Cfg.OnLost(self->m_Cfg.Ctx);
         KeSetEvent(&self->m_WakeEvent, IO_NO_INCREMENT, FALSE);
         break;
     case GLINK_EVENT_LOCAL_DISCONNECTED:

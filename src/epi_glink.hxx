@@ -216,6 +216,9 @@ typedef struct _EPI_GLINK_CLIENT_CONFIG
     void (*OnReceive)(void* Ctx, const void* Data, size_t Size);
     // PASSIVE_LEVEL, client thread. Must not call Start or Stop, or wait for a DSP answer.
     void (*OnState)(void* Ctx, BOOLEAN Connected);
+    // May be null. IRQL <= DISPATCH_LEVEL, maybe with a GLINK spin lock held: the link is down or the peer has closed the
+    // channel. Comes before OnState(FALSE), which has to wait for the client thread and for senders. May come more than once.
+    void (*OnLost)(void* Ctx);
 } EPI_GLINK_CLIENT_CONFIG;
 
 // One GLINK channel, kept open across ADSP restarts by a system thread that makes every open and close call.

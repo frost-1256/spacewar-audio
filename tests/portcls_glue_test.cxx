@@ -89,7 +89,10 @@ struct FakePort final : IPort {
     STDMETHODIMP_(NTSTATUS) NewRegistryKey(PREGISTRYKEY*, PUNKNOWN, ULONG, ACCESS_MASK, POBJECT_ATTRIBUTES, ULONG, PULONG) override { return STATUS_NOT_SUPPORTED; }
 };
 
-static FakePort* g_registered[2];           // topology, wave
+// In the order of the driver. The names are those of the INF.
+enum { kTopology, kWave, kTopologyMic, kWaveMic, kSubdevices };
+static const PCWSTR kNames[kSubdevices] = {L"Topology", L"Wave", L"TopologyMic", L"WaveMic"};
+static FakePort* g_registered[kSubdevices];
 static int g_connections = 0;
 
 static void FakeUnload(PDRIVER_OBJECT) { g_unloads++; }
@@ -105,7 +108,7 @@ NTSTATUS PcInitializeAdapterDriver(PDRIVER_OBJECT driver, PUNICODE_STRING, PDRIV
 }
 NTSTATUS PcAddAdapterDevice(PDRIVER_OBJECT, PDEVICE_OBJECT, PCPFNSTARTDEVICE start, ULONG objects, ULONG)
 {
-    CHECK(objects >= 2);
+    CHECK(objects == kSubdevices);
     g_startDevice = start;
     return STATUS_SUCCESS;
 }
@@ -134,16 +137,28 @@ NTSTATUS PcRegisterSubdevice(PDEVICE_OBJECT, PWSTR name, PUNKNOWN unknown)
     if (Fails()) return STATUS_UNSUCCESSFUL;
     auto* port = static_cast<FakePort*>(static_cast<PPORT>(unknown));
     port->Name = name;
-    port->AddRef();
-    g_registered[port->Wave ? 1 : 0] = port;
-    return STATUS_SUCCESS;
+    for (int i = 0; i < kSubdevices; i++) {
+        if (wcscmp(name, kNames[i])) continue;
+        CHECK(!g_registered[i] && (port->Wave != nullptr) == (i == kWave || i == kWaveMic));
+        port->AddRef();
+        g_registered[i] = port;
+        return STATUS_SUCCESS;
+    }
+    CHECK(!"unknown subdevice");
+    return STATUS_UNSUCCESSFUL;
 }
 NTSTATUS PcRegisterPhysicalConnection(PDEVICE_OBJECT, PUNKNOWN from, ULONG fromPin, PUNKNOWN to, ULONG toPin)
 {
     if (Fails()) return STATUS_UNSUCCESSFUL;
-    CHECK(from == static_cast<PPORT>(g_registered[1]) && to == static_cast<PPORT>(g_registered[0]));
-    CHECK(g_registered[1]->Filter->Pins[fromPin].KsPinDescriptor.DataFlow == KSPIN_DATAFLOW_OUT);
-    CHECK(g_registered[0]->Filter->Pins[toPin].KsPinDescriptor.DataFlow == KSPIN_DATAFLOW_IN);
+    // Playback: wave -> topology. Capture: topology -> wave.
+    const bool mic = from == static_cast<PPORT>(g_registered[kTopologyMic]);
+    FakePort* source = g_registered[mic ? kTopologyMic : kWave];
+    FakePort* sink = g_registered[mic ? kWaveMic : kTopology];
+    CHECK(from == static_cast<PPORT>(source) && to == static_cast<PPORT>(sink));
+    const KSPIN_DESCRIPTOR& out = source->Filter->Pins[fromPin].KsPinDescriptor;
+    const KSPIN_DESCRIPTOR& in = sink->Filter->Pins[toPin].KsPinDescriptor;
+    CHECK(out.DataFlow == KSPIN_DATAFLOW_OUT && out.Communication == KSPIN_COMMUNICATION_NONE && IsEqualGUID(*out.Category, KSCATEGORY_AUDIO));
+    CHECK(in.DataFlow == KSPIN_DATAFLOW_IN && in.Communication == KSPIN_COMMUNICATION_NONE && IsEqualGUID(*in.Category, KSCATEGORY_AUDIO));
     g_connections++;
     return STATUS_SUCCESS;
 }
@@ -286,16 +301,101 @@ static void CheckFilter(const PCFILTER_DESCRIPTOR* f, ULONG pins, ULONG nodes)
 
 static void TestDescriptors()
 {
-    const PCFILTER_DESCRIPTOR* wave = g_registered[1]->Filter;
+    const PCFILTER_DESCRIPTOR* wave = g_registered[kWave]->Filter;
     const PCFILTER_DESCRIPTOR* topology = g_registered[0]->Filter;
     CheckFilter(wave, 2, 1);
     CheckFilter(topology, 2, 2);
-    CHECK(wave->CategoryCount == 3 && topology->CategoryCount == 2 && g_connections == 1);
+    CHECK(wave->CategoryCount == 3 && topology->CategoryCount == 2 && g_connections == 2);
     CHECK(wave->Pins[0].MaxGlobalInstanceCount == 1 && wave->Pins[0].KsPinDescriptor.Communication == KSPIN_COMMUNICATION_SINK);
     CHECK(wave->Pins[1].KsPinDescriptor.Communication == KSPIN_COMMUNICATION_NONE);
     CHECK(IsEqualGUID(*topology->Pins[1].KsPinDescriptor.Category, KSNODETYPE_SPEAKER));
     CHECK(IsEqualGUID(*topology->Nodes[0].Type, KSNODETYPE_VOLUME) && IsEqualGUID(*topology->Nodes[1].Type, KSNODETYPE_MUTE));
     CHECK(!wcscmp(g_registered[1]->Name, L"Wave") && !wcscmp(g_registered[0]->Name, L"Topology"));      // as in the INF
+}
+
+static void TestMicDescriptors()
+{
+    const PCFILTER_DESCRIPTOR* wave = g_registered[kWaveMic]->Filter;
+    const PCFILTER_DESCRIPTOR* topology = g_registered[kTopologyMic]->Filter;
+    CheckFilter(wave, 2, 1);
+    CheckFilter(topology, 2, 2);
+    CHECK(wave->CategoryCount == 3 && IsEqualGUID(wave->Categories[1], KSCATEGORY_CAPTURE) && topology->CategoryCount == 2);
+    // What the capture pins of the PortCls drivers on a Windows PC report: OUT, SINK, "Recording Control".
+    const KSPIN_DESCRIPTOR& capture = wave->Pins[kMicWavePinCapture].KsPinDescriptor;
+    CHECK(capture.DataFlow == KSPIN_DATAFLOW_OUT && capture.Communication == KSPIN_COMMUNICATION_SINK && wave->Pins[kMicWavePinCapture].MaxGlobalInstanceCount == 1);
+    CHECK(IsEqualGUID(*capture.Category, KSCATEGORY_AUDIO) && capture.Name && IsEqualGUID(*capture.Name, KSAUDFNAME_RECORDING_CONTROL));
+    CHECK(wave->Pins[kMicWavePinBridge].KsPinDescriptor.Communication == KSPIN_COMMUNICATION_NONE && wave->Pins[kMicWavePinBridge].MaxGlobalInstanceCount == 0);
+    CHECK(IsEqualGUID(*wave->Nodes[0].Type, KSNODETYPE_ADC));
+    CHECK(IsEqualGUID(*topology->Pins[kMicTopologyPinMicrophone].KsPinDescriptor.Category, KSNODETYPE_MICROPHONE));
+    CHECK(IsEqualGUID(*topology->Nodes[0].Type, KSNODETYPE_VOLUME) && IsEqualGUID(*topology->Nodes[1].Type, KSNODETYPE_MUTE));
+    CHECK(IsEqualGUID(*topology->Nodes[0].Name, KSAUDFNAME_MIC_VOLUME) && IsEqualGUID(*topology->Nodes[1].Name, KSAUDFNAME_MIC_MUTE));
+}
+
+static bool WindowsSupports(FakePort* port, ULONG pin, KSDATAFORMAT* format, ULONG bytes);
+static void TestMicFormats()
+{
+    FakePort* port = g_registered[kWaveMic];
+    const PCPROPERTY_ITEM* propose = Find(port->Filter->AutomationTable, KSPROPSETID_Pin, KSPROPERTY_PIN_PROPOSEDATAFORMAT);
+    auto accepted = [&](Format f, ULONG pin = kMicWavePinCapture) {
+        ULONG size = f.Header.FormatSize;
+        return Ask(port, (ULONG)-1, propose, KSPROPERTY_TYPE_SET, &pin, sizeof(pin), &f, &size);
+    };
+    static const WORD tags[] = {WAVE_FORMAT_PCM, WAVE_FORMAT_EXTENSIBLE};
+    for (WORD tag : tags) {
+        for (WORD channels = 0; channels <= 8; channels++) CHECK(accepted(Make(tag, 16, channels)) == (channels == 1 || channels == 2 ? STATUS_SUCCESS : STATUS_NO_MATCH));
+        static const WORD depths[] = {8, 24, 32};
+        for (WORD bits : depths) CHECK(accepted(Make(tag, bits, 1)) == STATUS_NO_MATCH && accepted(Make(tag, bits, 2)) == STATUS_NO_MATCH);
+        static const DWORD rates[] = {8000, 16000, 44100, 96000};
+        for (DWORD rate : rates) CHECK(accepted(Make(tag, 16, 1, rate)) == STATUS_NO_MATCH && accepted(Make(tag, 16, 2, rate)) == STATUS_NO_MATCH);
+        CHECK(accepted(Make(tag, 16, 1), kMicWavePinBridge) == STATUS_INVALID_PARAMETER);
+    }
+    Format f = Make(WAVE_FORMAT_EXTENSIBLE, 16, 1);
+    static const DWORD masks[] = {0, KSAUDIO_SPEAKER_MONO, 1, 3};
+    for (DWORD mask : masks) { f.Wave.dwChannelMask = mask; CHECK(accepted(f) == STATUS_SUCCESS); }
+    f = Make(WAVE_FORMAT_EXTENSIBLE, 16, 2);
+    f.Wave.dwChannelMask = 0x33;
+    CHECK(accepted(f) == STATUS_NO_MATCH);
+    f = Make(WAVE_FORMAT_EXTENSIBLE, 16, 1);
+    f.Wave.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+    CHECK(accepted(f) == STATUS_NO_MATCH);
+
+    // The bare 64 bytes of AudioEndpointBuilder, and every other size that is too short to judge.
+    ULONG pin = kMicWavePinCapture;
+    for (ULONG bytes = 0; bytes < sizeof(KSDATAFORMAT) + sizeof(WAVEFORMATEX); bytes++) {
+        f = Make(WAVE_FORMAT_PCM, 16, 1);
+        f.Header.FormatSize = bytes;
+        ULONG size = bytes;
+        CHECK(Ask(port, (ULONG)-1, propose, KSPROPERTY_TYPE_SET, &pin, sizeof(pin), &f, &size) == STATUS_BUFFER_TOO_SMALL);
+    }
+    KSDATAFORMAT bare = {};
+    bare.FormatSize = sizeof(bare);
+    bare.MajorFormat = KSDATAFORMAT_TYPE_AUDIO;
+    bare.SubFormat = KSDATAFORMAT_SUBTYPE_PCM;
+    bare.Specifier = KSDATAFORMAT_SPECIFIER_WAVEFORMATEX;
+    CHECK(WindowsSupports(port, kMicWavePinCapture, &bare, sizeof(bare)));
+    bare.SubFormat.Data1 = 0x0092;
+    CHECK(!WindowsSupports(port, kMicWavePinCapture, &bare, sizeof(bare)));
+
+    // Data intersection: every result must be a format that the pin accepts.
+    const KSPIN_DESCRIPTOR& capture = port->Filter->Pins[kMicWavePinCapture].KsPinDescriptor;
+    CHECK(capture.DataRangesCount == 2);
+    ULONG seen = 0;
+    for (ULONG r = 0; r < capture.DataRangesCount; r++) {
+        KSDATARANGE_AUDIO asked = *reinterpret_cast<const KSDATARANGE_AUDIO*>(capture.DataRanges[r]);
+        const ULONG channels = asked.MaximumChannels;
+        seen |= channels;
+        asked.MinimumBitsPerSample = 8, asked.MaximumBitsPerSample = 32, asked.MinimumSampleFrequency = 8000, asked.MaximumSampleFrequency = 192000, asked.MaximumChannels = 8;
+        Format result = {};
+        ULONG length = 0;
+        auto intersect = [&](ULONG onPin, ULONG room) { return port->Wave->DataRangeIntersection(onPin, &asked.DataRange, capture.DataRanges[r], room, &result, &length); };
+        CHECK(intersect(kMicWavePinCapture, 0) == STATUS_BUFFER_OVERFLOW && length == sizeof(result) && intersect(kMicWavePinCapture, length) == STATUS_SUCCESS);
+        CHECK(result.Wave.Format.nChannels == channels && result.Wave.Format.wBitsPerSample == 16 && result.Wave.Format.nBlockAlign == 2 * channels);
+        CHECK(result.Wave.dwChannelMask == (channels == 1 ? 4u : 3u) && result.Header.SampleSize == 2 * channels && accepted(result) == STATUS_SUCCESS);
+        CHECK(intersect(kMicWavePinBridge, sizeof(result)) == STATUS_NO_MATCH);
+        asked.MaximumChannels = 1;
+        CHECK(intersect(kMicWavePinCapture, sizeof(result)) == (channels == 1 ? STATUS_SUCCESS : STATUS_NO_MATCH));
+    }
+    CHECK(seen == 3);
 }
 
 static void TestFormats()
@@ -427,9 +527,8 @@ static void TestHostConnector()
     CHECK(!WindowsSupports(port, kWavePinSink, &cd.Header, cd.Header.FormatSize));
 }
 
-static void TestNode(ULONG node, const GUID& set, ULONG id, ULONG type, LONG minimum, LONG maximum, LONG step, LONG first, LONG second)
+static void TestNode(FakePort* port, ULONG node, const GUID& set, ULONG id, ULONG type, LONG minimum, LONG maximum, LONG step, LONG first, LONG second)
 {
-    FakePort* port = g_registered[0];
     const PCPROPERTY_ITEM* item = Find(port->Filter->Nodes[node].AutomationTable, set, id);
     struct { KSPROPERTY_DESCRIPTION D; KSPROPERTY_MEMBERSHEADER M; KSPROPERTY_STEPPING_LONG R[2]; ULONG Guard; } range;
     RtlFillMemory(&range, sizeof(range), 0xCC);
@@ -467,8 +566,8 @@ static void TestNode(ULONG node, const GUID& set, ULONG id, ULONG type, LONG min
 
 static void TestTopology()
 {
-    TestNode(0, KSPROPSETID_Audio, KSPROPERTY_AUDIO_VOLUMELEVEL, 3, -96 * 65536, 0, 0x8000, -0x18000, -0x500000);
-    TestNode(1, KSPROPSETID_Audio, KSPROPERTY_AUDIO_MUTE, 11, 0, 1, 1, 1, 0);
+    TestNode(g_registered[kTopology], 0, KSPROPSETID_Audio, KSPROPERTY_AUDIO_VOLUMELEVEL, 3, -96 * 65536, 0, 0x8000, -0x18000, -0x500000);
+    TestNode(g_registered[kTopology], 1, KSPROPSETID_Audio, KSPROPERTY_AUDIO_MUTE, 11, 0, 1, 1, 1, 0);
     FakePort* port = g_registered[0];
     const PCPROPERTY_ITEM* volume = Find(port->Filter->Nodes[0].AutomationTable, KSPROPSETID_Audio, KSPROPERTY_AUDIO_VOLUMELEVEL);
     LONG channel = -1, value = 0x7FFFFFFF;
@@ -488,6 +587,103 @@ static void TestTopology()
     CHECK(answer.J.IsConnected && answer.J.ChannelMapping == 3 && answer.J.PortConnection == ePortConnIntegratedDevice);
     pin = kTopologyPinBridge;
     CHECK(Ask(port, (ULONG)-1, jack, KSPROPERTY_TYPE_GET, &pin, 4, &answer, &size) == STATUS_INVALID_PARAMETER);
+}
+
+static LONG NodeValue(FakePort* port, ULONG node, ULONG id, LONG channel)
+{
+    const PCPROPERTY_ITEM* item = Find(port->Filter->Nodes[node].AutomationTable, KSPROPSETID_Audio, id);
+    LONG value = 0x12345678;
+    ULONG size = 4;
+    CHECK(NT_SUCCESS(Ask(port, node, item, KSPROPERTY_TYPE_GET, &channel, 4, &value, &size)));
+    return value;
+}
+static void SetNodeValue(FakePort* port, ULONG node, ULONG id, LONG value)
+{
+    const PCPROPERTY_ITEM* item = Find(port->Filter->Nodes[node].AutomationTable, KSPROPSETID_Audio, id);
+    LONG channel = -1;
+    ULONG size = 4;
+    CHECK(NT_SUCCESS(Ask(port, node, item, KSPROPERTY_TYPE_SET, &channel, 4, &value, &size)));
+}
+
+static void TestMicTopology()
+{
+    FakePort* mic = g_registered[kTopologyMic];
+    FakePort* speaker = g_registered[kTopology];
+    TestNode(mic, 0, KSPROPSETID_Audio, KSPROPERTY_AUDIO_VOLUMELEVEL, 3, -96 * 65536, 0, 0x8000, -0x18000, -0x500000);
+    TestNode(mic, 1, KSPROPSETID_Audio, KSPROPERTY_AUDIO_MUTE, 11, 0, 1, 1, 1, 0);
+    // The settings of the two endpoints are independent.
+    SetNodeValue(speaker, 0, KSPROPERTY_AUDIO_VOLUMELEVEL, -10 * 65536);
+    SetNodeValue(mic, 0, KSPROPERTY_AUDIO_VOLUMELEVEL, -20 * 65536);
+    SetNodeValue(speaker, 1, KSPROPERTY_AUDIO_MUTE, FALSE);
+    SetNodeValue(mic, 1, KSPROPERTY_AUDIO_MUTE, TRUE);
+    for (LONG channel = 0; channel < 2; channel++) {
+        CHECK(NodeValue(speaker, 0, KSPROPERTY_AUDIO_VOLUMELEVEL, channel) == -10 * 65536 && NodeValue(mic, 0, KSPROPERTY_AUDIO_VOLUMELEVEL, channel) == -20 * 65536);
+        CHECK(!NodeValue(speaker, 1, KSPROPERTY_AUDIO_MUTE, channel) && NodeValue(mic, 1, KSPROPERTY_AUDIO_MUTE, channel) == TRUE);
+    }
+    SetNodeValue(speaker, 0, KSPROPERTY_AUDIO_VOLUMELEVEL, 0);
+    SetNodeValue(mic, 0, KSPROPERTY_AUDIO_VOLUMELEVEL, 0);
+    SetNodeValue(mic, 1, KSPROPERTY_AUDIO_MUTE, FALSE);
+
+    const PCPROPERTY_ITEM* jack = Find(mic->Filter->AutomationTable, KSPROPSETID_Jack, KSPROPERTY_JACK_DESCRIPTION);
+    struct { KSMULTIPLE_ITEM H; KSJACK_DESCRIPTION J; } answer = {};
+    ULONG pin = kMicTopologyPinMicrophone, size = 0;
+    CHECK(Ask(mic, (ULONG)-1, jack, KSPROPERTY_TYPE_GET, &pin, 4, nullptr, &size) == STATUS_BUFFER_OVERFLOW && size == sizeof(answer));
+    CHECK(Ask(mic, (ULONG)-1, jack, KSPROPERTY_TYPE_GET, &pin, 4, &answer, &size) == STATUS_SUCCESS && answer.H.Count == 1);
+    CHECK(answer.J.IsConnected && answer.J.PortConnection == ePortConnIntegratedDevice && answer.J.GenLocation == eGenLocPrimaryBox);
+    pin = kMicTopologyPinBridge;
+    CHECK(Ask(mic, (ULONG)-1, jack, KSPROPERTY_TYPE_GET, &pin, 4, &answer, &size) == STATUS_INVALID_PARAMETER);
+}
+
+// The capture stream, with a playback stream open beside it.
+static void TestMicStream()
+{
+    PMINIPORTWAVERT wave = g_registered[kWaveMic]->Wave;
+    FakePortStream port, speakerPort;
+    PMINIPORTWAVERTSTREAM speaker = nullptr, stream = nullptr, second = nullptr;
+    Format play = Make(WAVE_FORMAT_EXTENSIBLE, 32), mono = Make(WAVE_FORMAT_EXTENSIBLE, 16, 1), stereo = Make(WAVE_FORMAT_PCM, 16, 2);
+    CHECK(g_registered[kWave]->Wave->NewStream(&speaker, &speakerPort, kWavePinSink, FALSE, &play.Header) == STATUS_SUCCESS);
+    CHECK(wave->NewStream(&stream, &port, kMicWavePinCapture, TRUE, &play.Header) == STATUS_NO_MATCH && !stream);
+    CHECK(wave->NewStream(&stream, &port, kMicWavePinBridge, TRUE, &mono.Header) == STATUS_INVALID_PARAMETER);
+    CHECK(wave->NewStream(&stream, &port, kMicWavePinCapture, FALSE, &mono.Header) == STATUS_INVALID_PARAMETER);
+    CHECK(wave->NewStream(&stream, &port, kMicWavePinCapture, TRUE, &mono.Header) == STATUS_SUCCESS && stream);
+    CHECK(wave->NewStream(&second, &port, kMicWavePinCapture, TRUE, &mono.Header) == STATUS_DEVICE_BUSY && !second);
+    CHECK(g_objects == 2 && g_timers == 2);
+    PMINIPORTWAVERTSTREAMNOTIFICATION n = nullptr;
+    CHECK(stream->QueryInterface(IID_IMiniportWaveRTStreamNotification, (PVOID*)&n) == STATUS_SUCCESS && n);
+
+    PMDL mdl = nullptr;
+    ULONG actual = 0, offset = 99;
+    MEMORY_CACHING_TYPE cache = MmNonCached;
+    CHECK(n->AllocateBufferWithNotification(2, 1920, &mdl, &actual, &offset, &cache) == STATUS_SUCCESS);       // 2 x 10 ms mono
+    CHECK(mdl == &port.Mdl && actual == 1920 && offset == 0 && cache == MmCached);
+    KSRTAUDIO_HWLATENCY latency = {};
+    n->GetHWLatency(&latency);
+    CHECK(latency.FifoSize == 2 * 480 * 2);
+    KEVENT event = {};
+    CHECK(n->RegisterNotificationEvent(&event) == STATUS_SUCCESS && n->UnregisterNotificationEvent(&event) == STATUS_SUCCESS);
+    KSAUDIO_POSITION position = {1, 1};
+    CHECK(n->GetPosition(&position) == STATUS_SUCCESS && !position.PlayOffset && !position.WriteOffset);
+    static const KSSTATE states[] = {KSSTATE_ACQUIRE, KSSTATE_PAUSE, KSSTATE_RUN, KSSTATE_PAUSE, KSSTATE_RUN, KSSTATE_STOP};
+    for (KSSTATE state : states) CHECK(n->SetState(state) == STATUS_SUCCESS);
+    CHECK(n->SetFormat(&mono.Header) == STATUS_SUCCESS && !NT_SUCCESS(n->SetFormat(&stereo.Header)));       // a mono buffer exists
+    g_power->PowerChangeState3(PowerDeviceD3, PowerSystemWorking, PcExitLatencyFast);
+    g_power->PowerChangeState3(PowerDeviceD0, PowerSystemWorking, PcExitLatencyFast);
+    n->FreeBufferWithNotification(mdl, actual);
+    // Windows rounds an exclusive buffer to whole pages and fails Initialize() when it gets another size. The second
+    // one is IAudioClient::Initialize(EXCLUSIVE, hnsBufferDuration = 0) in mono: 50 ms, that is two pages, 4096 frames.
+    for (ULONG pages = 1; pages <= 90; pages++) {
+        CHECK(n->AllocateAudioBuffer(4096 * pages, &mdl, &actual, &offset, &cache) == STATUS_SUCCESS && actual == 4096 * pages);
+        n->FreeAudioBuffer(mdl, actual);
+        CHECK(n->AllocateBufferWithNotification(2, 4096 * pages, &mdl, &actual, &offset, &cache) == STATUS_SUCCESS && actual == 4096 * pages);
+        n->FreeBufferWithNotification(mdl, actual);
+    }
+    CHECK(!port.Mdls && !port.Maps && n->SetFormat(&stereo.Header) == STATUS_SUCCESS);
+    CHECK(n->AllocateBufferWithNotification(2, 3840, &mdl, &actual, &offset, &cache) == STATUS_SUCCESS && actual == 3840);
+    speaker->Release();                     // the other endpoint does not mind
+    CHECK(g_objects == 1 && g_timers == 1 && speakerPort.Refs == 1);
+    n->Release();
+    stream->Release();
+    CHECK(!port.Mdls && !port.Maps && port.Refs == 1 && !g_objects && !g_timers);
 }
 
 static void TestStream()
@@ -599,6 +795,58 @@ static void TestRegistry()
     RegClear();
 }
 
+// As above for the microphones: the parameters of a start, which fails here, and MicStatus.
+static void RunMicOnce()
+{
+    FakePortStream port;
+    Format format = Make(WAVE_FORMAT_EXTENSIBLE, 16, 2);
+    CHECK(NT_SUCCESS(g_registered[kWaveMic]->Wave->NewStream(&g_running, &port, kMicWavePinCapture, TRUE, &format.Header)));
+    PMDL mdl = nullptr;
+    ULONG actual = 0, offset = 0;
+    MEMORY_CACHING_TYPE cache = MmCached;
+    CHECK(NT_SUCCESS(g_running->AllocateAudioBuffer(3840, &mdl, &actual, &offset, &cache)));
+    CHECK(g_running->SetState(KSSTATE_RUN) == STATUS_SUCCESS);
+    g_waits = 0;
+    g_onWait = [] {
+        if (++g_waits != 5) return;
+        g_onWait = nullptr;
+        g_running->Release();                           // ends the thread
+    };
+    g_threadStart(g_threadContext);
+    CHECK(g_waits == 5 && !g_onWait && port.Refs == 1 && !port.Mdls);
+}
+static void TestMicRegistry()
+{
+    struct Case { int Gain, Boost; unsigned UsedGain, UsedBoost; };         // -1: no value
+    static const Case cases[] = {{-1, -1, 18, 6}, {0, 0, 0, 0}, {0, 7, 0, 7}, {20, 30, 20, 30}, {21, 31, 20, 30}, {0x7FFFFFFF, 0x7FFFFFFF, 20, 30}};
+    for (const Case& c : cases) {
+        RegClear();
+        if (c.Gain >= 0) RegSet(L"MicAnalogGain", (unsigned)c.Gain);
+        if (c.Boost >= 0) RegSet(L"MicBoostDb", (unsigned)c.Boost);
+        RunMicOnce();
+        unsigned value = 99;
+        CHECK(RegWritten(L"AnalogGain", &value) && value == c.UsedGain && RegWritten(L"BoostDb", &value) && value == c.UsedBoost);
+        CHECK(RegWritten(L"Channels", &value) && value == 2 && RegWritten(L"Event", &value) && value == 2);
+        CHECK(RegWritten(L"LastFault", &value) && value == (unsigned)HwStatus::SmmuUnsafe && RegWritten(L"Step", &value) && value == (unsigned)MicStep::SmmuBefore);
+        static const PCWSTR names[] = {L"Starts", L"Faults", L"Code", L"Periods", L"Overruns", L"StartMs", L"StopMs", L"CodecId", L"Variant",
+                                       L"SmmuBlockers", L"KeptBuffers", L"PeakAbs", L"RmsAbs", L"VotesLeft"};
+        for (PCWSTR name : names) CHECK(RegWritten(name, &value));
+    }
+    RegClear();
+    struct InputCase { int Left, Right; unsigned UsedLeft, UsedRight; };
+    static const InputCase inputs[] = {{-1, -1, 5, 5}, {1, 3, 1, 3}, {3, -1, 3, 5}, {0, 2, 5, 5}, {5, 0x7FFFFFFF, 5, 5}};
+    for (const InputCase& c : inputs) {
+        RegClear();
+        if (c.Left >= 0) RegSet(L"MicInputLeft", (unsigned)c.Left);
+        if (c.Right >= 0) RegSet(L"MicInputRight", (unsigned)c.Right);
+        RunMicOnce();
+        unsigned value = 99;
+        CHECK(RegWritten(L"InputLeft", &value) && value == c.UsedLeft && RegWritten(L"InputRight", &value) && value == c.UsedRight);
+        CHECK(RegWritten(L"PeakAbsRight", &value) && !value && RegWritten(L"RmsAbsRight", &value) && !value);
+    }
+    RegClear();
+}
+
 int main()
 {
     static DRIVER_OBJECT driver;
@@ -609,13 +857,19 @@ int main()
 
     CHECK(NT_SUCCESS(Start()));
     const int steps = g_step;
-    CHECK(g_power && g_registered[0] && g_registered[1] && g_ports == 2 && g_threads == 0);
+    CHECK(g_power && g_ports == kSubdevices && g_threads == 0);
+    for (FakePort* port : g_registered) CHECK(port != nullptr);
     TestDescriptors();
     TestFormats();
     TestHostConnector();
     TestTopology();
     TestStream();
     TestRegistry();
+    TestMicDescriptors();
+    TestMicFormats();
+    TestMicTopology();
+    TestMicStream();
+    TestMicRegistry();
 
     // A second device does not disturb the first one.
     CHECK(!NT_SUCCESS(g_startDevice(&g_otherDevice, nullptr, nullptr)) && g_power);
@@ -627,7 +881,7 @@ int main()
     CHECK(!g_ports && g_pool == base);
 
     // Every PortCls call fails once: nothing leaks and nothing stays registered.
-    CHECK(steps == 8);
+    CHECK(steps == 15);                     // power, 3 for each subdevice, 2 connections
     for (int i = 1; i <= steps; i++) {
         CHECK(!NT_SUCCESS(Start(i)) && !g_power);
         ReleaseSubdevices();
@@ -636,6 +890,7 @@ int main()
     for (int i = 0; i < 3; i++) {           // disable and enable
         CHECK(NT_SUCCESS(Start()));
         TestStream();
+        TestMicStream();
         Pnp(&g_device, IRP_MN_START_DEVICE);
         CHECK(g_power != nullptr);
         Pnp(&g_device, IRP_MN_REMOVE_DEVICE);

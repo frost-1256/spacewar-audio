@@ -8,11 +8,11 @@
 // The ceiling is a part of the gain, not a limiter: a full-scale sample at 0 dB
 // volume leaves at exactly the ceiling. The clamp behind it only guards against bugs.
 #pragma once
+#include "epi_stream_client.hxx"
 
 namespace epi {
 namespace audio {
 
-constexpr UINT32 kSampleRate = 48000;
 constexpr UINT32 kChannels = 2;
 constexpr UINT32 kOutFrameBytes = kChannels * sizeof(INT32);
 constexpr UINT32 kRampFrames = kSampleRate / 200;       // 5 ms, linear

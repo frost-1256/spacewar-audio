@@ -1,5 +1,5 @@
 ; SPDX-License-Identifier: MIT
-; EpiAudio.inf - Akatsuki Project audio driver for the speakers of the Nothing Phone (1) "spacewar" (SM7325)
+; EpiAudio.inf - Akatsuki Project audio driver for the speakers and microphones of the Nothing Phone (1) "spacewar" (SM7325)
 ;
 ; ROOT\EPIAUDIO : devnode made by hand (devcon install, devgen), for tests with an unchanged DSDT
 ; ACPI\AKAT0002 : amplifier device of the Akatsuki DSDT
@@ -10,7 +10,7 @@ Signature   = "$Windows NT$"
 Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/27/2026,1.0.0.4
+DriverVer   = 12/27/2026,1.1.0.1
 CatalogFile = epiaudio.cat
 PnpLockdown = 1
 
@@ -54,18 +54,35 @@ AddInterface = %KSCATEGORY_RENDER%,   "Wave",     EpiAudio.Wave
 AddInterface = %KSCATEGORY_REALTIME%, "Wave",     EpiAudio.Wave
 AddInterface = %KSCATEGORY_AUDIO%,    "Topology", EpiAudio.Topology
 AddInterface = %KSCATEGORY_TOPOLOGY%, "Topology", EpiAudio.Topology
+AddInterface = %KSCATEGORY_AUDIO%,    "WaveMic",     EpiAudio.WaveMic
+AddInterface = %KSCATEGORY_CAPTURE%,  "WaveMic",     EpiAudio.WaveMic
+AddInterface = %KSCATEGORY_REALTIME%, "WaveMic",     EpiAudio.WaveMic
+AddInterface = %KSCATEGORY_AUDIO%,    "TopologyMic", EpiAudio.TopologyMic
+AddInterface = %KSCATEGORY_TOPOLOGY%, "TopologyMic", EpiAudio.TopologyMic
 
 [EpiAudio.Wave]
 AddReg = EpiAudio.Wave.AddReg
 [EpiAudio.Wave.AddReg]
 HKR,,CLSID,,%Proxy.CLSID%
-HKR,,FriendlyName,,%DeviceDesc%
+HKR,,FriendlyName,,%WaveName%
 
 [EpiAudio.Topology]
 AddReg = EpiAudio.Topology.AddReg
 [EpiAudio.Topology.AddReg]
 HKR,,CLSID,,%Proxy.CLSID%
 HKR,,FriendlyName,,%TopologyName%
+
+[EpiAudio.WaveMic]
+AddReg = EpiAudio.WaveMic.AddReg
+[EpiAudio.WaveMic.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%WaveMicName%
+
+[EpiAudio.TopologyMic]
+AddReg = EpiAudio.TopologyMic.AddReg
+[EpiAudio.TopologyMic.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%TopologyMicName%
 
 [EpiAudio_Device.NT.Services]
 AddService = EpiAudio, 0x00000002, EpiAudio.Service
@@ -78,23 +95,36 @@ ErrorControl  = 1       ; SERVICE_ERROR_NORMAL
 ServiceBinary = %13%\EpiAudio.sys
 AddReg        = EpiAudio.Service.AddReg
 
-; Existing values are kept (0x00010003: REG_DWORD, no overwrite). Read before every playback.
+; Read before every start of a stream. 0x00010003: REG_DWORD, an existing value is kept. MicAnalogGain and
+; MicBoostDb (0x00010001) are written by every installation, because 1.1.0.0 left other defaults behind.
 ;   MaxCeilingNegDb     level of a full-scale sample at 100 % volume, in dB below full scale, 0..48
 ;   UseReceiverProfile  1: both amplifiers without the boost converter, much quieter
 ;   ProtectEnable       0: no speaker protection (high-pass, thermal governor, peak limiter)
+;   MicAnalogGain       gain of the microphone converters, 0..20 in steps of 1.5 dB. 18: 27 dB
+;   MicBoostDb          extra software gain for the microphones, 0..30 dB. Raises the noise too
+;   MicInputLeft        microphone of the left and of the mono channel: 1, 3 or 5 for AMIC1, AMIC3 or AMIC5
+;   MicInputRight       microphone of the right channel. The same as left: both channels get this one
 [EpiAudio.Service.AddReg]
 HKR,Parameters,MaxCeilingNegDb,0x00010003,12
 HKR,Parameters,UseReceiverProfile,0x00010003,0
 HKR,Parameters,ProtectEnable,0x00010003,1
+HKR,Parameters,MicAnalogGain,0x00010001,18
+HKR,Parameters,MicBoostDb,0x00010001,6
+HKR,Parameters,MicInputLeft,0x00010003,5
+HKR,Parameters,MicInputRight,0x00010003,5
 
 [Strings]
 ProviderName = "spacewar-woa"
-DiskName     = "TFA9873 Audio Install Disk"
-DeviceDesc   = "TFA9873 Audio"
-TopologyName = "TFA9873 Audio Topology"
-ServiceName  = "TFA9873 Audio (WaveRT)"
+DiskName     = "Nothing Phone (1) Audio Install Disk"
+DeviceDesc   = "Nothing Phone (1) Audio"
+WaveName        = "TFA9873 Audio"
+TopologyName    = "TFA9873 Audio Topology"
+WaveMicName     = "WCD9385 Audio"
+TopologyMicName = "WCD9385 Audio Topology"
+ServiceName  = "Nothing Phone (1) Audio (WaveRT)"
 Proxy.CLSID          = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_AUDIO     = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
 KSCATEGORY_RENDER    = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_CAPTURE   = "{65E8773D-8F56-11D0-A3B9-00A0C9223196}"
 KSCATEGORY_REALTIME  = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
 KSCATEGORY_TOPOLOGY  = "{DDA54A40-1E4C-11D1-A050-405705C10000}"

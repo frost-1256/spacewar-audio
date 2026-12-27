@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 //
-// Topology miniport: bridge pin -> volume -> mute -> speaker pin. The nodes only store
-// their settings in VolumeState; the pump applies them in software.
+// Topology miniports. The nodes only store their settings in VolumeState; the pump threads
+// apply them in software.
+//   "Topology"      bridge pin -> volume -> mute -> speaker pin
+//   "TopologyMic"   microphone pin -> volume -> mute -> bridge pin
 #include "epi_audio_driver.hxx"
 
 using namespace epi::audio;
@@ -17,6 +19,7 @@ NTSTATUS VolumeHandler(PPCPROPERTY_REQUEST request);
 NTSTATUS MuteHandler(PPCPROPERTY_REQUEST request);
 NTSTATUS CpuHandler(PPCPROPERTY_REQUEST request);
 NTSTATUS JackHandler(PPCPROPERTY_REQUEST request);
+NTSTATUS MicJackHandler(PPCPROPERTY_REQUEST request);
 
 KSDATARANGE g_BridgeRange = {sizeof(KSDATARANGE), 0, 0, 0, STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO), STATICGUIDOF(KSDATAFORMAT_SUBTYPE_ANALOG),
                              STATICGUIDOF(KSDATAFORMAT_SPECIFIER_NONE)};
@@ -60,16 +63,43 @@ PCFILTER_DESCRIPTOR g_Filter = {
     0, &g_FilterAutomation, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(g_Pins), g_Pins, sizeof(PCNODE_DESCRIPTOR), SIZEOF_ARRAY(g_Nodes), g_Nodes,
     SIZEOF_ARRAY(g_Connections), g_Connections, SIZEOF_ARRAY(g_Categories), g_Categories};
 
+const PCPIN_DESCRIPTOR g_MicPins[] = {
+    {0, 0, 0, nullptr,
+     {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_IN, KSPIN_COMMUNICATION_NONE, &KSNODETYPE_MICROPHONE, nullptr, 0}},
+    {0, 0, 0, nullptr,
+     {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, nullptr, 0}},
+};
+const PCPROPERTY_ITEM g_MicFilterProperties[] = {
+    {&KSPROPSETID_Jack, KSPROPERTY_JACK_DESCRIPTION, kGet, MicJackHandler},
+};
+DEFINE_PCAUTOMATION_TABLE_PROP(g_MicFilterAutomation, g_MicFilterProperties);
+const PCNODE_DESCRIPTOR g_MicNodes[] = {
+    {0, &g_VolumeAutomation, &KSNODETYPE_VOLUME, &KSAUDFNAME_MIC_VOLUME},
+    {0, &g_MuteAutomation, &KSNODETYPE_MUTE, &KSAUDFNAME_MIC_MUTE},
+};
+const PCCONNECTION_DESCRIPTOR g_MicConnections[] = {
+    {PCFILTER_NODE, kMicTopologyPinMicrophone, kNodeVolume, 1},
+    {kNodeVolume, 0, kNodeMute, 1},
+    {kNodeMute, 0, PCFILTER_NODE, kMicTopologyPinBridge},
+};
+PCFILTER_DESCRIPTOR g_MicFilter = {
+    0, &g_MicFilterAutomation, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(g_MicPins), g_MicPins, sizeof(PCNODE_DESCRIPTOR), SIZEOF_ARRAY(g_MicNodes),
+    g_MicNodes, SIZEOF_ARRAY(g_MicConnections), g_MicConnections, SIZEOF_ARRAY(g_Categories), g_Categories};
+
 class TopologyMiniport final : public IMiniportTopology, public CUnknown {
 public:
     DECLARE_STD_UNKNOWN();
     IMP_IMiniportTopology;
-    explicit TopologyMiniport(Adapter* adapter) : CUnknown(nullptr), adapter_(adapter) { adapter_->GetOuterUnknown()->AddRef(); }
+    TopologyMiniport(Adapter* adapter, Endpoint endpoint) : CUnknown(nullptr), adapter_(adapter), endpoint_(endpoint)
+    {
+        adapter_->GetOuterUnknown()->AddRef();
+    }
     ~TopologyMiniport() { adapter_->GetOuterUnknown()->Release(); }
-    VolumeState& Volume() { return adapter_->Device().Volume(); }
+    VolumeState& Volume() { return adapter_->Device(endpoint_).Volume(); }
 
 private:
     Adapter* adapter_;
+    const Endpoint endpoint_;
 };
 
 VolumeState& VolumeOf(PPCPROPERTY_REQUEST request)
@@ -173,13 +203,13 @@ NTSTATUS CpuHandler(PPCPROPERTY_REQUEST request)
     return STATUS_SUCCESS;
 }
 
-// The speaker pin is a built-in speaker pair that is always there.
-NTSTATUS JackHandler(PPCPROPERTY_REQUEST request)
+// Built into the phone and always there.
+NTSTATUS AnswerJack(PPCPROPERTY_REQUEST request, ULONG pin, DWORD channels, EPcxGeoLocation location)
 {
     if (request->Verb & KSPROPERTY_TYPE_BASICSUPPORT) return AnswerAccessFlags(request, kGet);
     if (!(request->Verb & KSPROPERTY_TYPE_GET)) return STATUS_INVALID_DEVICE_REQUEST;
     if (request->InstanceSize < sizeof(ULONG) || !request->Instance) return STATUS_INVALID_PARAMETER;
-    if (*static_cast<const ULONG*>(request->Instance) != kTopologyPinSpeaker) return STATUS_INVALID_PARAMETER;
+    if (*static_cast<const ULONG*>(request->Instance) != pin) return STATUS_INVALID_PARAMETER;
     struct Answer {
         KSMULTIPLE_ITEM Header;
         KSJACK_DESCRIPTION Jack;
@@ -192,16 +222,22 @@ NTSTATUS JackHandler(PPCPROPERTY_REQUEST request)
     auto* answer = static_cast<Answer*>(request->Value);
     answer->Header.Size = sizeof(Answer);
     answer->Header.Count = 1;
-    answer->Jack.ChannelMapping = KSAUDIO_SPEAKER_STEREO;
+    answer->Jack.ChannelMapping = channels;
     answer->Jack.Color = 0;
     answer->Jack.ConnectionType = eConnTypeAtapiInternal;
-    answer->Jack.GeoLocation = eGeoLocFront;
+    answer->Jack.GeoLocation = location;
     answer->Jack.GenLocation = eGenLocPrimaryBox;
     answer->Jack.PortConnection = ePortConnIntegratedDevice;
     answer->Jack.IsConnected = TRUE;
     request->ValueSize = sizeof(Answer);
     return STATUS_SUCCESS;
 }
+NTSTATUS JackHandler(PPCPROPERTY_REQUEST request)
+{
+    return AnswerJack(request, kTopologyPinSpeaker, KSAUDIO_SPEAKER_STEREO, eGeoLocFront);
+}
+// Microphone jacks report no channel mapping.
+NTSTATUS MicJackHandler(PPCPROPERTY_REQUEST request) { return AnswerJack(request, kMicTopologyPinMicrophone, 0, eGeoLocBottom); }
 
 // ---------------------------------------------------------------------------------------
 // Miniport
@@ -223,7 +259,7 @@ STDMETHODIMP_(NTSTATUS) TopologyMiniport::Init(PUNKNOWN, PRESOURCELIST, PPORTTOP
 
 STDMETHODIMP_(NTSTATUS) TopologyMiniport::GetDescription(PPCFILTER_DESCRIPTOR* Description)
 {
-    *Description = &g_Filter;
+    *Description = endpoint_ == Endpoint::Mic ? &g_MicFilter : &g_Filter;
     return STATUS_SUCCESS;
 }
 
@@ -234,9 +270,9 @@ STDMETHODIMP_(NTSTATUS) TopologyMiniport::DataRangeIntersection(ULONG, PKSDATARA
 
 } // namespace
 
-NTSTATUS CreateTopologyMiniport(Adapter* adapter, PUNKNOWN* out)
+NTSTATUS CreateTopologyMiniport(Adapter* adapter, Endpoint endpoint, PUNKNOWN* out)
 {
-    auto* miniport = new (POOL_FLAG_NON_PAGED, EPIAUDIO_TAG) TopologyMiniport(adapter);
+    auto* miniport = new (POOL_FLAG_NON_PAGED, EPIAUDIO_TAG) TopologyMiniport(adapter, endpoint);
     if (!miniport) return STATUS_INSUFFICIENT_RESOURCES;
     miniport->AddRef();
     *out = static_cast<PMINIPORTTOPOLOGY>(miniport);

@@ -2,8 +2,8 @@
 //
 // Entry points, PnP and power management, registry. See epi_audio_driver.hxx.
 //
-// StartDevice() touches no hardware: the ADSP channel, the pins and the amplifiers are
-// used only between KSSTATE_RUN and the end of the fade-out behind it.
+// StartDevice() touches no hardware: the ADSP channel, the pins, the amplifiers and the
+// codec are used only while a stream runs, and for the fade-out behind a playback.
 #include <initguid.h>
 #include "epi_audio_driver.hxx"
 
@@ -17,7 +17,7 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
 
 namespace {
 
-constexpr ULONG kMaxSubdevices = 2;
+constexpr ULONG kMaxSubdevices = 4;
 constexpr UINT32 kRetryMs = 100;
 constexpr UINT32 kPreviousDeviceMs = 2000;
 constexpr UINT32 kUnloadRetryMs = 1000;
@@ -25,7 +25,7 @@ constexpr UINT32 kUnloadRetryMs = 1000;
 PDRIVER_UNLOAD g_PortClsUnload;
 UNICODE_STRING g_ServiceKey;                // null-terminated copy
 Adapter* volatile g_Adapter;                // no reference: the destructor clears it
-AudioDevice* volatile g_Orphan;             // GLINK never confirmed its close
+AudioCore* volatile g_Orphan;               // GLINK never confirmed its close
 
 void SleepMs(UINT32 ms) { KernelDelay().SleepMs(ms); }
 
@@ -56,29 +56,71 @@ UINT32 ReadDword(HANDLE key, PCWSTR name, UINT32 fallback)
     return result;
 }
 
-// Pump thread, before every hardware start: a change is used from the next playback on.
-AudioConfig ReadConfig()
+HANDLE OpenParameters()
 {
-    AudioConfig config = {kCeilingDefaultNegDb, false, true};
     const HANDLE service = OpenServiceKey();
-    if (!service) return config;
+    if (!service) return nullptr;
     UNICODE_STRING name = RTL_CONSTANT_STRING(L"Parameters");
     OBJECT_ATTRIBUTES attributes;
     InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, service, nullptr);
     HANDLE key = nullptr;
-    if (NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &attributes))) {
+    if (!NT_SUCCESS(ZwOpenKey(&key, KEY_READ, &attributes))) key = nullptr;
+    ZwClose(service);
+    return key;
+}
+
+// Pump threads, before every hardware start: a change is used from the next stream on.
+AudioConfig ReadConfig()
+{
+    AudioConfig config = {kCeilingDefaultNegDb, false, true};
+    if (const HANDLE key = OpenParameters()) {
         config.CeilingNegDb = ClampCeiling(ReadDword(key, L"MaxCeilingNegDb", kCeilingDefaultNegDb));
         config.Receiver = ReadDword(key, L"UseReceiverProfile", 0) != 0;
         config.Protect = ReadDword(key, L"ProtectEnable", 1) != 0;
         ZwClose(key);
     }
-    ZwClose(service);
     return config;
 }
 
-// There is no kernel debugger on the phone, so the last result can be read with
+// The engine limits the values.
+CaptureConfig ReadMicConfig()
+{
+    CaptureConfig config = kMicConfigDefault;
+    if (const HANDLE key = OpenParameters()) {
+        config.AnalogGain = ReadDword(key, L"MicAnalogGain", kMicGainDefault);
+        config.BoostDb = ReadDword(key, L"MicBoostDb", kMicBoostDefaultDb);
+        config.Input[0] = ReadDword(key, L"MicInputLeft", kMicInputDefault);
+        config.Input[1] = ReadDword(key, L"MicInputRight", kMicInputDefault);
+        ZwClose(key);
+    }
+    return config;
+}
+
+// There is no kernel debugger on the phone, so the last results can be read with
 //   reg query HKLM\SYSTEM\CurrentControlSet\Services\EpiAudio\Status
-// The key is volatile and holds nothing the driver ever reads back.
+//   reg query HKLM\SYSTEM\CurrentControlSet\Services\EpiAudio\MicStatus
+// The keys are volatile and hold nothing the driver ever reads back.
+struct StatusValue { PCWSTR Name; UINT32 Value; };
+void WriteValues(PCWSTR subkey, const StatusValue* values, ULONG count)
+{
+    const HANDLE service = OpenServiceKey();
+    if (!service) return;
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, subkey);
+    OBJECT_ATTRIBUTES attributes;
+    InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, service, nullptr);
+    HANDLE key = nullptr;
+    if (NT_SUCCESS(ZwCreateKey(&key, KEY_WRITE, &attributes, 0, nullptr, REG_OPTION_VOLATILE, nullptr))) {
+        for (ULONG i = 0; i < count; ++i) {
+            RtlInitUnicodeString(&name, values[i].Name);
+            UINT32 data = values[i].Value;
+            (void)ZwSetValueKey(key, &name, 0, REG_DWORD, &data, sizeof(data));
+        }
+        ZwClose(key);
+    }
+    ZwClose(service);
+}
+
 void WriteStatus(const AudioDevice& device, EngineEvent event, HwStatus status)
 {
     const EngineStats& stats = device.Engine().Stats();
@@ -89,58 +131,90 @@ void WriteStatus(const AudioDevice& device, EngineEvent event, HwStatus status)
            static_cast<UINT32>(diag.Step), static_cast<UINT32>(diag.Code), stats.Periods, stats.Underruns, stats.LongestGapUs,
            diag.Smmu.Blockers, diag.KeptBuffers);
 
-    const HANDLE service = OpenServiceKey();
-    if (!service) return;
-    UNICODE_STRING name = RTL_CONSTANT_STRING(L"Status");
-    OBJECT_ATTRIBUTES attributes;
-    InitializeObjectAttributes(&attributes, &name, OBJ_KERNEL_HANDLE | OBJ_CASE_INSENSITIVE, service, nullptr);
-    HANDLE key = nullptr;
-    if (NT_SUCCESS(ZwCreateKey(&key, KEY_WRITE, &attributes, 0, nullptr, REG_OPTION_VOLATILE, nullptr))) {
-        const struct { PCWSTR Name; UINT32 Value; } values[] = {
-            {L"Event", static_cast<UINT32>(event)},             // 0 started, 1 stopped, 2 fault
-            {L"Starts", stats.Starts},
-            {L"Resumes", stats.Resumes},
-            {L"Faults", stats.Faults},
-            {L"LastFault", static_cast<UINT32>(stats.LastFault)},       // HwStatus
-            {L"Step", static_cast<UINT32>(diag.Step)},                  // HwStep
-            {L"Code", static_cast<UINT32>(diag.Code)},
-            {L"Periods", stats.Periods},
-            {L"DroppedPeriods", stats.DroppedPeriods},
-            {L"Underruns", stats.Underruns},
-            {L"LongestGapUs", stats.LongestGapUs},
-            {L"StartMs", diag.StartMs},
-            {L"StopMs", diag.StopMs},
-            {L"SmmuBlockers", diag.Smmu.Blockers},
-            {L"SmmuFsr", diag.Smmu.Cb22Fsr},
-            {L"SmmuFar", diag.Smmu.Cb22FarLo},
-            {L"TopStatus0", diag.AmpStatus0[0]},                // registers 0x10 and 0x11 before the last power-down
-            {L"TopStatus1", diag.AmpStatus1[0]},
-            {L"BottomStatus0", diag.AmpStatus0[1]},
-            {L"BottomStatus1", diag.AmpStatus1[1]},
-            {L"SafetyResets", diag.SafetyResets},
-            {L"LastWriteStatus", diag.LastWriteStatus},
-            {L"KeptBuffers", static_cast<UINT32>(diag.KeptBuffers)},
-            {L"ProtectEnabled", protect.Enabled ? 1u : 0u},     // speaker protection since the last start
-            {L"ProtectMaxCutMilliDb", protect.MaxCutMilliDb},
-            {L"ProtectLimiterHits", protect.LimiterHits},       // frames above the threshold
-            {L"ProtectThermalPeakPermille", protect.ThermalPeakPermille},
-            {L"GlinkRelease", static_cast<UINT32>(diag.Release)},
-        };
-        for (const auto& value : values) {
-            UNICODE_STRING valueName;
-            RtlInitUnicodeString(&valueName, value.Name);
-            UINT32 data = value.Value;
-            (void)ZwSetValueKey(key, &valueName, 0, REG_DWORD, &data, sizeof(data));
-        }
-        ZwClose(key);
-    }
-    ZwClose(service);
+    const StatusValue values[] = {
+        {L"Event", static_cast<UINT32>(event)},             // 0 started, 1 stopped, 2 fault
+        {L"Starts", stats.Starts},
+        {L"Resumes", stats.Resumes},
+        {L"Faults", stats.Faults},
+        {L"LastFault", static_cast<UINT32>(stats.LastFault)},       // HwStatus
+        {L"Step", static_cast<UINT32>(diag.Step)},                  // HwStep
+        {L"Code", static_cast<UINT32>(diag.Code)},
+        {L"Periods", stats.Periods},
+        {L"DroppedPeriods", stats.DroppedPeriods},
+        {L"Underruns", stats.Underruns},
+        {L"LongestGapUs", stats.LongestGapUs},
+        {L"StartMs", diag.StartMs},
+        {L"StopMs", diag.StopMs},
+        {L"SmmuBlockers", diag.Smmu.Blockers},
+        {L"SmmuFsr", diag.Smmu.Cb22Fsr},
+        {L"SmmuFar", diag.Smmu.Cb22FarLo},
+        {L"TopStatus0", diag.AmpStatus0[0]},                // registers 0x10 and 0x11 before the last power-down
+        {L"TopStatus1", diag.AmpStatus1[0]},
+        {L"BottomStatus0", diag.AmpStatus0[1]},
+        {L"BottomStatus1", diag.AmpStatus1[1]},
+        {L"SafetyResets", diag.SafetyResets},
+        {L"LastWriteStatus", diag.LastWriteStatus},
+        {L"KeptBuffers", static_cast<UINT32>(diag.KeptBuffers)},
+        {L"ProtectEnabled", protect.Enabled ? 1u : 0u},     // speaker protection since the last start
+        {L"ProtectMaxCutMilliDb", protect.MaxCutMilliDb},
+        {L"ProtectLimiterHits", protect.LimiterHits},       // frames above the threshold
+        {L"ProtectThermalPeakPermille", protect.ThermalPeakPermille},
+        {L"GlinkRelease", static_cast<UINT32>(diag.Release)},
+    };
+    WriteValues(L"Status", values, ARRAYSIZE(values));
+}
+
+void WriteMicStatus(const CaptureDevice& device, EngineEvent event, HwStatus status)
+{
+    const CaptureStats stats = device.Engine().Stats();
+    const MicDiag& diag = device.Diag();
+    EpiLog("mic %s, status %d, step %u, code 0x%08X, periods %u, overruns %u, longest gap %u us, SMMU blockers 0x%X, kept buffers %d",
+           event == EngineEvent::Started ? "started" : event == EngineEvent::Stopped ? "stopped" : "FAULT", static_cast<INT32>(status),
+           static_cast<UINT32>(diag.Step), static_cast<UINT32>(diag.Code), stats.Periods, stats.Overruns, stats.LongestGapUs,
+           diag.Smmu.Blockers, diag.KeptBuffers);
+    const StatusValue values[] = {
+        {L"Event", static_cast<UINT32>(event)},             // 0 started, 1 stopped, 2 fault
+        {L"Starts", stats.Starts},
+        {L"Faults", stats.Faults},
+        {L"LastFault", static_cast<UINT32>(stats.LastFault)},       // HwStatus
+        {L"Step", static_cast<UINT32>(diag.Step)},                  // MicStep
+        {L"Code", static_cast<UINT32>(diag.Code)},
+        {L"Periods", stats.Periods},
+        {L"SilentPeriods", stats.SilentPeriods},
+        {L"DroppedPeriods", stats.DroppedPeriods},
+        {L"Overruns", stats.Overruns},
+        {L"TimeJumps", diag.TimeJumps},
+        {L"LongestGapUs", stats.LongestGapUs},
+        {L"StartMs", diag.StartMs},
+        {L"StopMs", diag.StopMs},
+        {L"CodecId", diag.CodecId},                         // 0x010D
+        {L"Variant", diag.Variant},                         // 5: WCD9385
+        {L"Channels", stats.Channels},
+        {L"AnalogGain", stats.Config.AnalogGain},
+        {L"BoostDb", stats.Config.BoostDb},
+        {L"InputLeft", stats.Config.Input[0]},              // AMIC number, also of the mono channel
+        {L"InputRight", stats.Config.Input[1]},
+        {L"PeakAbs", stats.PeakAbs[0]},                     // of the last recording, before volume and boost
+        {L"RmsAbs", stats.RmsAbs[0]},
+        {L"PeakAbsRight", stats.PeakAbs[1]},                // 0 for a mono recording
+        {L"RmsAbsRight", stats.RmsAbs[1]},
+        {L"SwrReadRetries", diag.SwrReadRetries},
+        {L"SmmuBlockers", diag.Smmu.Blockers},
+        {L"SmmuFsr", diag.Smmu.Cb22Fsr},
+        {L"LastReadStatus", diag.LastReadStatus},
+        {L"StrayWrites", diag.StrayWrites},
+        {L"KeptBuffers", static_cast<UINT32>(diag.KeptBuffers)},
+        {L"VotesLeft", diag.VotesLeft},                     // bit 0: block 3, bit 1: block 4
+        {L"UndoFailures", diag.UndoFailures},
+        {L"GlinkRelease", static_cast<UINT32>(diag.Release)},
+    };
+    WriteValues(L"MicStatus", values, ARRAYSIZE(values));
 }
 
 // TRUE when GLINK has let go of an earlier device.
 bool ReleaseOrphan()
 {
-    AudioDevice* orphan = g_Orphan;
+    AudioCore* orphan = g_Orphan;
     if (!orphan) return true;
     if (!NT_SUCCESS(orphan->Release())) return false;
     g_Orphan = nullptr;
@@ -150,12 +224,12 @@ bool ReleaseOrphan()
 
 // Creates a port with its miniport and registers the pair. *Port gets a reference.
 NTSTATUS InstallSubdevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST Resources, Adapter* Owner, PCWSTR Name,
-                          REFGUID PortClass, NTSTATUS (*Create)(Adapter*, PUNKNOWN*), PPORT* Port)
+                          REFGUID PortClass, Endpoint Kind, NTSTATUS (*Create)(Adapter*, Endpoint, PUNKNOWN*), PPORT* Port)
 {
     PPORT port = nullptr;
     PUNKNOWN miniport = nullptr;
     NTSTATUS status = PcNewPort(&port, PortClass);
-    if (NT_SUCCESS(status)) status = Create(Owner, &miniport);
+    if (NT_SUCCESS(status)) status = Create(Owner, Kind, &miniport);
     if (NT_SUCCESS(status)) status = port->Init(DeviceObject, Irp, miniport, static_cast<PADAPTERPOWERMANAGEMENT3>(Owner), Resources);
     if (NT_SUCCESS(status)) status = PcRegisterSubdevice(DeviceObject, const_cast<PWSTR>(Name), port);
     if (miniport) miniport->Release();      // the port keeps its own
@@ -184,12 +258,12 @@ NTSTATUS Adapter::Create(PDEVICE_OBJECT owner, Adapter** out)
     if (!adapter) return STATUS_INSUFFICIENT_RESOURCES;
     adapter->AddRef();
     adapter->owner_ = owner;
-    adapter->device_ = new (POOL_FLAG_NON_PAGED, EPIAUDIO_TAG) AudioDevice();
-    if (!adapter->device_) {
+    adapter->core_ = new (POOL_FLAG_NON_PAGED, EPIAUDIO_TAG) AudioCore();
+    if (!adapter->core_) {
         adapter->Release();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    adapter->device_->Init({ReadConfig, WriteStatus});
+    adapter->core_->Init({ReadConfig, WriteStatus}, {ReadMicConfig, WriteMicStatus});
     // Two devices would fight over the same pins.
     if (InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(&g_Adapter), adapter, nullptr)) {
         adapter->Release();
@@ -201,12 +275,12 @@ NTSTATUS Adapter::Create(PDEVICE_OBJECT owner, Adapter** out)
 
 Adapter::~Adapter()
 {
-    if (device_) {
-        device_->CloseStream();             // done already: every stream holds a reference to this object
+    if (core_) {
+        core_->CloseStreams();              // done already: every stream holds a reference to this object
         // GLINK may still call into a channel that it has not closed. The device then
         // stays, and DriverUnload() waits for it.
-        if (NT_SUCCESS(device_->Release())) delete device_;
-        else g_Orphan = device_;
+        if (NT_SUCCESS(core_->Release())) delete core_;
+        else g_Orphan = core_;
     }
     (void)InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(&g_Adapter), nullptr, this);
 }
@@ -225,9 +299,10 @@ STDMETHODIMP_(NTSTATUS) Adapter::NonDelegatingQueryInterface(REFIID iid, PVOID* 
     return STATUS_SUCCESS;
 }
 
-// PASSIVE_LEVEL. D1..D3: returns after the amplifiers are down, the stream is closed and
-// GLINK is released. D0: a stream that is still in KSSTATE_RUN starts again by itself.
-void Adapter::SetPower(DEVICE_POWER_STATE state) { device_->SetPower(state == PowerDeviceD0); }
+// PASSIVE_LEVEL. D1..D3: returns after the amplifiers and the codec are down, both streams
+// are closed and GLINK is released. D0: streams that are still in KSSTATE_RUN start again by
+// themselves.
+void Adapter::SetPower(DEVICE_POWER_STATE state) { core_->SetPower(state == PowerDeviceD0); }
 
 STDMETHODIMP_(void) Adapter::PowerChangeState(POWER_STATE NewState) { SetPower(NewState.DeviceState); }
 STDMETHODIMP_(void) Adapter::PowerChangeState2(DEVICE_POWER_STATE NewDeviceState, SYSTEM_POWER_STATE) { SetPower(NewDeviceState); }
@@ -286,15 +361,24 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
     status = PcRegisterAdapterPowerManagement(unknown, DeviceObject);
     const bool power = NT_SUCCESS(status);
 
+    // The names are those of the INF.
     PPORT topology = nullptr;
     PPORT wave = nullptr;
-    if (NT_SUCCESS(status))
-        status = InstallSubdevice(DeviceObject, Irp, ResourceList, adapter, L"Topology", CLSID_PortTopology, CreateTopologyMiniport, &topology);
-    if (NT_SUCCESS(status))
-        status = InstallSubdevice(DeviceObject, Irp, ResourceList, adapter, L"Wave", CLSID_PortWaveRT, CreateWaveMiniport, &wave);
+    PPORT topologyMic = nullptr;
+    PPORT waveMic = nullptr;
+    const auto install = [&](PCWSTR name, REFGUID port, Endpoint endpoint, NTSTATUS (*create)(Adapter*, Endpoint, PUNKNOWN*), PPORT* out) {
+        if (NT_SUCCESS(status)) status = InstallSubdevice(DeviceObject, Irp, ResourceList, adapter, name, port, endpoint, create, out);
+    };
+    install(L"Topology", CLSID_PortTopology, Endpoint::Speaker, CreateTopologyMiniport, &topology);
+    install(L"Wave", CLSID_PortWaveRT, Endpoint::Speaker, CreateWaveMiniport, &wave);
+    install(L"TopologyMic", CLSID_PortTopology, Endpoint::Mic, CreateTopologyMiniport, &topologyMic);
+    install(L"WaveMic", CLSID_PortWaveRT, Endpoint::Mic, CreateWaveMiniport, &waveMic);
     if (NT_SUCCESS(status)) status = PcRegisterPhysicalConnection(DeviceObject, wave, kWavePinBridge, topology, kTopologyPinBridge);
-    if (topology) topology->Release();
-    if (wave) wave->Release();
+    if (NT_SUCCESS(status))
+        status = PcRegisterPhysicalConnection(DeviceObject, topologyMic, kMicTopologyPinBridge, waveMic, kMicWavePinBridge);
+    const PPORT ports[] = {topology, wave, topologyMic, waveMic};
+    for (PPORT port : ports)
+        if (port) port->Release();
     if (!NT_SUCCESS(status) && power) (void)PcUnregisterAdapterPowerManagement(DeviceObject);
     adapter->Release();                     // PortCls and the miniports keep theirs
     EpiLog("device start: 0x%08X", static_cast<UINT32>(status));
@@ -310,7 +394,7 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         Adapter* adapter = g_Adapter;
         if (adapter && adapter->Owner() == DeviceObject) {
             adapter->AddRef();
-            adapter->Device().SetPower(false);
+            adapter->Core().SetPower(false);
             (void)PcUnregisterAdapterPowerManagement(DeviceObject);
             const NTSTATUS status = PcDispatchIrp(DeviceObject, Irp);
             adapter->Release();

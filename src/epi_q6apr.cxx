@@ -34,6 +34,8 @@ void OsEventWait(EPI_OS_EVENT* Ev, UINT32 Ms)
     // KernelMode wait: the kernel stack, which may hold the response buffer, is not paged out.
     (void)KeWaitForSingleObject(Ev, Executive, KernelMode, FALSE, &due);
 }
+BOOLEAN OsGateInit(EPI_OS_EVENT* Gate) { KeInitializeEvent(Gate, SynchronizationEvent, TRUE); return TRUE; }
+void OsGateEnter(EPI_OS_EVENT* Gate) { (void)KeWaitForSingleObject(Gate, Executive, KernelMode, FALSE, nullptr); }
 #else
 class OsLockHolder
 {
@@ -51,7 +53,21 @@ void OsEventUninit(EPI_OS_EVENT* Ev) { if (*Ev) { CloseHandle(*Ev); *Ev = nullpt
 void OsEventClear(EPI_OS_EVENT* Ev) { ResetEvent(*Ev); }
 void OsEventSet(EPI_OS_EVENT* Ev) { SetEvent(*Ev); }
 void OsEventWait(EPI_OS_EVENT* Ev, UINT32 Ms) { (void)WaitForSingleObject(*Ev, Ms); }
+BOOLEAN OsGateInit(EPI_OS_EVENT* Gate) { *Gate = CreateEventW(nullptr, FALSE, TRUE, nullptr); return *Gate != nullptr; }
+void OsGateEnter(EPI_OS_EVENT* Gate) { (void)WaitForSingleObject(*Gate, INFINITE); }
 #endif
+
+// The wait is bounded, because every holder is: by its timeout, or at once when the channel is lost.
+class OsGateHolder
+{
+public:
+    explicit OsGateHolder(EPI_OS_EVENT* Gate) : m_Gate(Gate) { if (m_Gate) OsGateEnter(m_Gate); }
+    ~OsGateHolder() { if (m_Gate) OsEventSet(m_Gate); }
+    OsGateHolder(const OsGateHolder&) = delete;
+    OsGateHolder& operator=(const OsGateHolder&) = delete;
+private:
+    EPI_OS_EVENT* m_Gate;
+};
 
 UINT32 Lsw(UINT64 v) { return (UINT32)(v & 0xFFFFFFFFu); }
 UINT32 Msw(UINT64 v) { return (UINT32)(v >> 32); }
@@ -168,6 +184,51 @@ UINT32 EpiAfeBuildI2sConfig(void* Buf, UINT32 Cap, UINT16 PortId, const EPI_PCM_
     return sizeof(*p);
 }
 
+UINT32 EpiAfeBuildCodecDmaConfig(void* Buf, UINT32 Cap, UINT16 PortId, const EPI_PCM_FORMAT* Fmt, UINT16 ActiveChannelsMask)
+{
+    if (!ValidFormat(Fmt) || ActiveChannelsMask > 0xFF) return 0;
+    UINT16 bits = 0;
+    for (UINT16 m = ActiveChannelsMask; m; m &= (UINT16)(m - 1)) bits++;
+    if (bits != Fmt->Channels) return 0;
+    auto* p = Begin<EPI_PKT_AFE_CODEC_DMA_CONFIG>(Buf, Cap);
+    if (!p) return 0;
+    FillHdr(&p->Hdr, sizeof(*p), EPI_APR_SVC_AFE, 0, 0, EPI_AFE_PORT_CMD_SET_PARAM_V2);
+    p->Cmd.PortId = PortId;
+    p->Cmd.PayloadSize = sizeof(p->Param) + sizeof(p->Data);
+    p->Param.ModuleId = EPI_AFE_MODULE_AUDIO_DEV_INTERFACE;
+    p->Param.ParamId = EPI_AFE_PARAM_ID_CODEC_DMA_CONFIG;
+    p->Param.ParamSize = sizeof(p->Data);
+    p->Data.MinorVersion = EPI_AFE_API_VERSION_CODEC_DMA;
+    p->Data.SampleRate = Fmt->SampleRate;
+    p->Data.BitWidth = Fmt->BitsPerSample;
+    p->Data.DataFormat = EPI_AFE_LINEAR_PCM_DATA;
+    p->Data.Channels = Fmt->Channels;
+    p->Data.ActiveChannelsMask = ActiveChannelsMask;
+    return sizeof(*p);
+}
+
+UINT32 EpiAfeBuildHwVote(void* Buf, UINT32 Cap, UINT32 BlockId)
+{
+    if (BlockId != EPI_AFE_HW_BLOCK_MACRO && BlockId != EPI_AFE_HW_BLOCK_DCODEC) return 0;
+    auto* p = Begin<EPI_PKT_AFE_HW_VOTE>(Buf, Cap);
+    if (!p) return 0;
+    FillHdr(&p->Hdr, sizeof(*p), EPI_APR_SVC_AFE, 0, 0, EPI_AFE_CMD_LPASS_HW_VOTE);
+    p->BlockId = BlockId;
+    memcpy(p->Client, EPI_AFE_HW_VOTE_CLIENT, sizeof(p->Client));
+    return sizeof(*p);
+}
+
+UINT32 EpiAfeBuildHwDevote(void* Buf, UINT32 Cap, UINT32 BlockId, UINT32 Handle)
+{
+    if ((BlockId != EPI_AFE_HW_BLOCK_MACRO && BlockId != EPI_AFE_HW_BLOCK_DCODEC) || !Handle) return 0;
+    auto* p = Begin<EPI_PKT_AFE_HW_DEVOTE>(Buf, Cap);
+    if (!p) return 0;
+    FillHdr(&p->Hdr, sizeof(*p), EPI_APR_SVC_AFE, 0, 0, EPI_AFE_CMD_LPASS_HW_DEVOTE);
+    p->BlockId = BlockId;
+    p->Handle = Handle;
+    return sizeof(*p);
+}
+
 UINT32 EpiAfeBuildPortCmd(void* Buf, UINT32 Cap, UINT16 PortId, UINT32 Opcode)
 {
     if (Opcode != EPI_AFE_PORT_CMD_DEVICE_START && Opcode != EPI_AFE_PORT_CMD_DEVICE_STOP) return 0;
@@ -178,13 +239,13 @@ UINT32 EpiAfeBuildPortCmd(void* Buf, UINT32 Cap, UINT16 PortId, UINT32 Opcode)
     return sizeof(*p);
 }
 
-UINT32 EpiAdmBuildOpen(void* Buf, UINT32 Cap, UINT16 PortId, const EPI_PCM_FORMAT* Fmt, UINT32 TopologyId)
+UINT32 EpiAdmBuildOpen(void* Buf, UINT32 Cap, UINT16 PortId, const EPI_PCM_FORMAT* Fmt, UINT32 TopologyId, UINT16 Path)
 {
-    if (!ValidFormat(Fmt)) return 0;
+    if (!ValidFormat(Fmt) || (Path != EPI_ADM_PATH_PLAYBACK && Path != EPI_ADM_PATH_LIVE_REC)) return 0;
     auto* p = Begin<EPI_PKT_ADM_OPEN_V5>(Buf, Cap);
     if (!p) return 0;
     FillHdr(&p->Hdr, sizeof(*p), EPI_APR_SVC_ADM, PortId, PortId, EPI_ADM_CMD_DEVICE_OPEN_V5);
-    p->Mode = EPI_ADM_PATH_PLAYBACK;
+    p->Mode = Path;
     p->Endpoint1 = PortId;
     p->Endpoint2 = EPI_ADM_ENDPOINT_IGNORE;
     p->TopologyId = TopologyId;
@@ -195,14 +256,14 @@ UINT32 EpiAdmBuildOpen(void* Buf, UINT32 Cap, UINT16 PortId, const EPI_PCM_FORMA
     return sizeof(*p);
 }
 
-UINT32 EpiAdmBuildOpenV8(void* Buf, UINT32 Cap, UINT16 PortId, const EPI_PCM_FORMAT* Fmt, UINT32 TopologyId)
+UINT32 EpiAdmBuildOpenV8(void* Buf, UINT32 Cap, UINT16 PortId, const EPI_PCM_FORMAT* Fmt, UINT32 TopologyId, UINT16 Path)
 {
-    if (!ValidFormat(Fmt)) return 0;
+    if (!ValidFormat(Fmt) || (Path != EPI_ADM_PATH_PLAYBACK && Path != EPI_ADM_PATH_LIVE_REC)) return 0;
     UINT32 size = (UINT32)offsetof(EPI_PKT_ADM_OPEN_V8, ChannelMap) + ((Fmt->Channels + 3u) & ~3u);
     auto* p = Begin<EPI_PKT_ADM_OPEN_V8>(Buf, Cap, size);
     if (!p) return 0;
     FillHdr(&p->Hdr, size, EPI_APR_SVC_ADM, PortId, PortId, EPI_ADM_CMD_DEVICE_OPEN_V8);
-    p->Mode = EPI_ADM_PATH_PLAYBACK;
+    p->Mode = Path;
     p->TopologyId = TopologyId;
     p->Endpoint1 = PortId;
     p->Endpoint2 = EPI_ADM_ENDPOINT_IGNORE;
@@ -214,15 +275,15 @@ UINT32 EpiAdmBuildOpenV8(void* Buf, UINT32 Cap, UINT16 PortId, const EPI_PCM_FOR
     return size;
 }
 
-UINT32 EpiAdmBuildMatrixMap(void* Buf, UINT32 Cap, UINT16 SessionId, const UINT16* CoppIds, UINT16 NumCopps)
+UINT32 EpiAdmBuildMatrixMap(void* Buf, UINT32 Cap, UINT16 SessionId, const UINT16* CoppIds, UINT16 NumCopps, UINT32 MatrixId)
 {
-    if (!CoppIds || NumCopps == 0 || NumCopps > EPI_ADM_MAX_COPPS) return 0;
+    if (!CoppIds || NumCopps == 0 || NumCopps > EPI_ADM_MAX_COPPS || MatrixId > EPI_ADM_MATRIX_ID_AUDIO_TX) return 0;
     // The COPP list is 16-bit entries padded to a 32-bit boundary.
     UINT32 size = (UINT32)offsetof(EPI_PKT_ADM_MATRIX_MAP_V5, CoppIds) + ((NumCopps + 1u) & ~1u) * 2u;
     auto* p = Begin<EPI_PKT_ADM_MATRIX_MAP_V5>(Buf, Cap, size);
     if (!p) return 0;
     FillHdr(&p->Hdr, size, EPI_APR_SVC_ADM, 0, 0, EPI_ADM_CMD_MATRIX_MAP_ROUTINGS_V5);
-    p->MatrixId = EPI_ADM_MATRIX_ID_AUDIO_RX;
+    p->MatrixId = MatrixId;
     p->NumSessions = 1;
     p->SessionId = SessionId;
     p->NumCopps = NumCopps;
@@ -332,6 +393,56 @@ UINT32 EpiAsmBuildWrite(void* Buf, UINT32 Cap, UINT8 Session, UINT8 Stream, UINT
     return sizeof(*p);                      // timestamp and flags 0: no timestamp
 }
 
+UINT32 EpiAsmBuildOpenRead(void* Buf, UINT32 Cap, UINT8 Session, UINT8 Stream, UINT16 BitsPerSample)
+{
+    if (!ValidSession(Session) || (BitsPerSample != 16 && BitsPerSample != 32)) return 0;
+    auto* p = Begin<EPI_PKT_ASM_OPEN_READ_V3>(Buf, Cap);
+    if (!p) return 0;
+    UINT16 port = AsmPort(Session, Stream);
+    FillHdr(&p->Hdr, sizeof(*p), EPI_APR_SVC_ASM, port, port, EPI_ASM_STREAM_CMD_OPEN_READ_V3);
+    p->SrcEndpoint = EPI_ASM_END_POINT_DEVICE_MATRIX;
+    p->PreProcTopology = EPI_ASM_TOPOLOGY_NULL_POPP;
+    p->EncFmtId = EPI_ASM_MEDIA_FMT_MULTI_CHANNEL_PCM_V5;
+    p->BitsPerSample = BitsPerSample;
+    return sizeof(*p);
+}
+
+UINT32 EpiAsmBuildPcmEncoder(void* Buf, UINT32 Cap, UINT8 Session, UINT8 Stream, const EPI_PCM_FORMAT* Fmt)
+{
+    if (!ValidSession(Session) || !ValidFormat(Fmt)) return 0;
+    auto* p = Begin<EPI_PKT_ASM_ENC_PCM_V5>(Buf, Cap);
+    if (!p) return 0;
+    UINT16 port = AsmPort(Session, Stream);
+    FillHdr(&p->Hdr, sizeof(*p), EPI_APR_SVC_ASM, port, port, EPI_ASM_STREAM_CMD_SET_ENCDEC_PARAM);
+    p->ParamId = EPI_ASM_PARAM_ID_ENC_CFG_BLK_V2;
+    p->ParamSize = sizeof(*p) - (UINT32)offsetof(EPI_PKT_ASM_ENC_PCM_V5, FramesPerBuf);
+    p->EncCfgBlkSize = sizeof(*p) - (UINT32)offsetof(EPI_PKT_ASM_ENC_PCM_V5, Channels);
+    p->Channels = Fmt->Channels;
+    p->BitsPerSample = Fmt->BitsPerSample;
+    p->SampleRate = Fmt->SampleRate;
+    p->IsSigned = 1;
+    p->SampleWordSize = Fmt->BitsPerSample;
+    FillChannelMap(p->ChannelMap, Fmt->Channels);
+    return sizeof(*p);                      // endianness and mode 0, as for playback
+}
+
+UINT32 EpiAsmBuildRead(void* Buf, UINT32 Cap, UINT8 Session, UINT8 Stream, UINT32 MemMapHandle, UINT64 DspAddr,
+                       UINT32 SizeBytes, UINT32 SeqId)
+{
+    if (!ValidSession(Session) || !SizeBytes || (SizeBytes & 31) || (DspAddr & 31) || (SeqId & EPI_APR_TOKEN_SYNC)) return 0;
+    auto* p = Begin<EPI_PKT_ASM_READ_V2>(Buf, Cap);
+    if (!p) return 0;
+    UINT16 port = AsmPort(Session, Stream);
+    FillHdr(&p->Hdr, sizeof(*p), EPI_APR_SVC_ASM, port, port, EPI_ASM_DATA_CMD_READ_V2);
+    p->Hdr.Token = SeqId;
+    p->AddrLsw = Lsw(DspAddr);
+    p->AddrMsw = Msw(DspAddr);
+    p->MemMapHandle = MemMapHandle;
+    p->SizeBytes = SizeBytes;
+    p->SeqId = SeqId;
+    return sizeof(*p);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Transaction engine
 // ---------------------------------------------------------------------------------------------------------------
@@ -342,15 +453,20 @@ BOOLEAN EpiQ6Apr::Init(EPI_APR_SEND Send, void* SendCtx)
     m_SendCtx = SendCtx;
     m_WriteDone = nullptr;
     m_WriteDoneCtx = nullptr;
+    m_ReadDone = nullptr;
+    m_ReadDoneCtx = nullptr;
     m_Online = FALSE;
+    m_Serialized = FALSE;
     m_Seq = 0;
     memset(&Stats, 0, sizeof(Stats));
     memset(m_Txn, 0, sizeof(m_Txn));
     OsLockInit(&m_Lock);
+    if (!OsGateInit(&m_Gate)) return FALSE;
     for (UINT32 i = 0; i < EPI_APR_MAX_TRANSACTIONS; i++)
     {
         if (OsEventInit(&m_Txn[i].Event)) continue;
         while (i--) OsEventUninit(&m_Txn[i].Event);
+        OsEventUninit(&m_Gate);
         return FALSE;
     }
     return TRUE;
@@ -360,6 +476,7 @@ void EpiQ6Apr::Uninit()
 {
     SetOnline(FALSE);
     for (auto& t : m_Txn) OsEventUninit(&t.Event);
+    OsEventUninit(&m_Gate);
 }
 
 void EpiQ6Apr::SetWriteDone(EPI_ASM_WRITE_DONE Cb, void* Ctx)
@@ -367,6 +484,13 @@ void EpiQ6Apr::SetWriteDone(EPI_ASM_WRITE_DONE Cb, void* Ctx)
     OsLockHolder lock(&m_Lock);
     m_WriteDone = Cb;
     m_WriteDoneCtx = Ctx;
+}
+
+void EpiQ6Apr::SetReadDone(EPI_ASM_READ_DONE Cb, void* Ctx)
+{
+    OsLockHolder lock(&m_Lock);
+    m_ReadDone = Cb;
+    m_ReadDoneCtx = Ctx;
 }
 
 // Lock held. The event is set under the lock, so the waiter cannot recycle the slot while it is still in use here.
@@ -389,6 +513,9 @@ void EpiQ6Apr::SetOnline(BOOLEAN Online)
 void EpiQ6Apr::OnReceive(const void* Data, size_t Size)
 {
     EPI_ASM_WRITE_DONE cb = nullptr;
+    EPI_ASM_READ_DONE readCb = nullptr;
+    EPI_ASM_EVENT_READ_DONE_V2 read = {};
+    BOOLEAN isRead = FALSE;
     void* cbCtx = nullptr;
     UINT64 dspAddr = 0;
     UINT32 status = 0;
@@ -441,10 +568,24 @@ void EpiQ6Apr::OnReceive(const void* Data, size_t Size)
             if (!basic->Status) return;     // only an acknowledgement; WRITE_DONE returns the buffer
             status = basic->Status;
         }
+        else if (h->SrcSvc == EPI_APR_SVC_ASM && h->Opcode == EPI_ASM_DATA_EVENT_READ_DONE_V2)
+        {
+            if (msg.PayloadSize != sizeof(read)) { Stats.RxMalformed++; return; }
+            memcpy(&read, msg.Payload, sizeof(read));
+            isRead = TRUE;
+        }
+        else if (h->SrcSvc == EPI_APR_SVC_ASM && basic && basic->Opcode == EPI_ASM_DATA_CMD_READ_V2)
+        {
+            if (!basic->Status) return;     // only an acknowledgement
+            read.Status = basic->Status;
+            isRead = TRUE;
+        }
         else { Stats.RxUnmatched++; return; }
-        cb = m_WriteDone;
-        cbCtx = m_WriteDoneCtx;
+        if (isRead) readCb = m_ReadDone;
+        else cb = m_WriteDone;
+        cbCtx = isRead ? m_ReadDoneCtx : m_WriteDoneCtx;
     }
+    if (readCb) readCb(cbCtx, (UINT8)(msg.Hdr->DstPort >> 8), msg.Hdr->Token, &read);
     if (cb) cb(cbCtx, (UINT8)(msg.Hdr->DstPort >> 8), msg.Hdr->Token, dspAddr, status);
 }
 
@@ -455,6 +596,7 @@ EPI_APR_STATUS EpiQ6Apr::Transact(void* Pkt, UINT32 Size, UINT32 RspOpcode, void
     if (Result) memset(Result, 0, sizeof(*Result));
     if (!h || Size < sizeof(*h) || h->PktSize != Size || (RspCap && !Rsp)) return EPI_APR_INVALID_PARAM;
 
+    OsGateHolder gate(m_Serialized ? &m_Gate : nullptr);
     EPI_APR_TXN* t = nullptr;
     {
         OsLockHolder lock(&m_Lock);
@@ -613,6 +755,33 @@ EPI_APR_STATUS EpiAfePortStop(EpiQ6Apr* Apr, UINT16 PortId)
     return Command(Apr, &p, EpiAfeBuildPortCmd(&p, sizeof(p), PortId, EPI_AFE_PORT_CMD_DEVICE_STOP));
 }
 
+EPI_APR_STATUS EpiAfeVoteHw(EpiQ6Apr* Apr, UINT32 BlockId, UINT32* Handle)
+{
+    EPI_PKT_AFE_HW_VOTE p;
+    UINT32 handle = 0;
+    EPI_APR_RESULT res;
+    const UINT32 n = EpiAfeBuildHwVote(&p, sizeof(p), BlockId);
+    if (!Apr || !Handle || !n) return EPI_APR_INVALID_PARAM;
+    *Handle = 0;
+    const EPI_APR_STATUS st = Apr->Transact(&p, n, EPI_AFE_CMDRSP_LPASS_HW_VOTE, &handle, sizeof(handle), &res);
+    if (st != EPI_APR_OK) return st;
+    if (res.RspSize < sizeof(handle) || !handle) return EPI_APR_BAD_RESPONSE;       // 0 means: no vote
+    *Handle = handle;
+    return EPI_APR_OK;
+}
+
+EPI_APR_STATUS EpiAfeDevoteHw(EpiQ6Apr* Apr, UINT32 BlockId, UINT32 Handle)
+{
+    EPI_PKT_AFE_HW_DEVOTE p;
+    return Command(Apr, &p, EpiAfeBuildHwDevote(&p, sizeof(p), BlockId, Handle));
+}
+
+EPI_APR_STATUS EpiAfeConfigCodecDma(EpiQ6Apr* Apr, UINT16 PortId, const EPI_PCM_FORMAT* Fmt, UINT16 ActiveChannelsMask)
+{
+    EPI_PKT_AFE_CODEC_DMA_CONFIG p;
+    return Command(Apr, &p, EpiAfeBuildCodecDmaConfig(&p, sizeof(p), PortId, Fmt, ActiveChannelsMask));
+}
+
 // V5 and V8 have the same response payload.
 static EPI_APR_STATUS AdmOpen(EpiQ6Apr* Apr, void* Pkt, UINT32 Size, UINT32 RspOpcode, UINT16* CoppId)
 {
@@ -627,22 +796,22 @@ static EPI_APR_STATUS AdmOpen(EpiQ6Apr* Apr, void* Pkt, UINT32 Size, UINT32 RspO
     return EPI_APR_OK;
 }
 
-EPI_APR_STATUS EpiAdmOpen(EpiQ6Apr* Apr, UINT16 PortId, const EPI_PCM_FORMAT* Fmt, UINT32 TopologyId, UINT16* CoppId)
+EPI_APR_STATUS EpiAdmOpen(EpiQ6Apr* Apr, UINT16 PortId, const EPI_PCM_FORMAT* Fmt, UINT32 TopologyId, UINT16* CoppId, UINT16 Path)
 {
     EPI_PKT_ADM_OPEN_V5 p;
-    return AdmOpen(Apr, &p, EpiAdmBuildOpen(&p, sizeof(p), PortId, Fmt, TopologyId), EPI_ADM_CMDRSP_DEVICE_OPEN_V5, CoppId);
+    return AdmOpen(Apr, &p, EpiAdmBuildOpen(&p, sizeof(p), PortId, Fmt, TopologyId, Path), EPI_ADM_CMDRSP_DEVICE_OPEN_V5, CoppId);
 }
 
-EPI_APR_STATUS EpiAdmOpenV8(EpiQ6Apr* Apr, UINT16 PortId, const EPI_PCM_FORMAT* Fmt, UINT32 TopologyId, UINT16* CoppId)
+EPI_APR_STATUS EpiAdmOpenV8(EpiQ6Apr* Apr, UINT16 PortId, const EPI_PCM_FORMAT* Fmt, UINT32 TopologyId, UINT16* CoppId, UINT16 Path)
 {
     EPI_PKT_ADM_OPEN_V8 p;
-    return AdmOpen(Apr, &p, EpiAdmBuildOpenV8(&p, sizeof(p), PortId, Fmt, TopologyId), EPI_ADM_CMDRSP_DEVICE_OPEN_V8, CoppId);
+    return AdmOpen(Apr, &p, EpiAdmBuildOpenV8(&p, sizeof(p), PortId, Fmt, TopologyId, Path), EPI_ADM_CMDRSP_DEVICE_OPEN_V8, CoppId);
 }
 
-EPI_APR_STATUS EpiAdmMatrixMap(EpiQ6Apr* Apr, UINT16 SessionId, const UINT16* CoppIds, UINT16 NumCopps)
+EPI_APR_STATUS EpiAdmMatrixMap(EpiQ6Apr* Apr, UINT16 SessionId, const UINT16* CoppIds, UINT16 NumCopps, UINT32 MatrixId)
 {
     EPI_PKT_ADM_MATRIX_MAP_V5 p;
-    return Command(Apr, &p, EpiAdmBuildMatrixMap(&p, sizeof(p), SessionId, CoppIds, NumCopps));
+    return Command(Apr, &p, EpiAdmBuildMatrixMap(&p, sizeof(p), SessionId, CoppIds, NumCopps, MatrixId));
 }
 
 EPI_APR_STATUS EpiAdmClose(EpiQ6Apr* Apr, UINT16 PortId, UINT16 CoppId)
@@ -694,6 +863,27 @@ EPI_APR_STATUS EpiAsmWrite(EpiQ6Apr* Apr, UINT8 Session, UINT8 Stream, UINT32 Me
 {
     EPI_PKT_ASM_WRITE_V2 p;
     UINT32 n = EpiAsmBuildWrite(&p, sizeof(p), Session, Stream, MemMapHandle, DspAddr, SizeBytes, SeqId);
+    if (!Apr || !n) return EPI_APR_INVALID_PARAM;
+    return Apr->Post(&p, n);
+}
+
+EPI_APR_STATUS EpiAsmOpenRead(EpiQ6Apr* Apr, UINT8 Session, UINT8 Stream, UINT16 BitsPerSample)
+{
+    EPI_PKT_ASM_OPEN_READ_V3 p;
+    return Command(Apr, &p, EpiAsmBuildOpenRead(&p, sizeof(p), Session, Stream, BitsPerSample));
+}
+
+EPI_APR_STATUS EpiAsmSetPcmEncoder(EpiQ6Apr* Apr, UINT8 Session, UINT8 Stream, const EPI_PCM_FORMAT* Fmt)
+{
+    EPI_PKT_ASM_ENC_PCM_V5 p;
+    return Command(Apr, &p, EpiAsmBuildPcmEncoder(&p, sizeof(p), Session, Stream, Fmt));
+}
+
+EPI_APR_STATUS EpiAsmRead(EpiQ6Apr* Apr, UINT8 Session, UINT8 Stream, UINT32 MemMapHandle, UINT64 DspAddr,
+                          UINT32 SizeBytes, UINT32 SeqId)
+{
+    EPI_PKT_ASM_READ_V2 p;
+    UINT32 n = EpiAsmBuildRead(&p, sizeof(p), Session, Stream, MemMapHandle, DspAddr, SizeBytes, SeqId);
     if (!Apr || !n) return EPI_APR_INVALID_PARAM;
     return Apr->Post(&p, n);
 }

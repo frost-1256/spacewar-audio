@@ -72,8 +72,12 @@ static BOOLEAN ExDeleteTimer(PEX_TIMER t, BOOLEAN, BOOLEAN, void*)
     return TRUE;
 }
 
+#include "../src/epi_stream_client.cxx"
+#include "../src/epi_apr_hub.cxx"
 #include "../src/epi_audio_engine.cxx"
+#include "../src/epi_capture_engine.cxx"
 #include "../src/epi_speaker_hw.cxx"
+#include "../src/epi_mic_hw.cxx"
 #include "../src/epi_audio_device.cxx"
 
 static bool Near(double a, double b, double tolerance) { return std::fabs(a - b) <= tolerance; }
@@ -219,6 +223,19 @@ static void TestPlan()
     const RingPlan shared = PlanRing(960 * 8, 2, 32);
     CHECK(shared.Bytes == 960 * 8 && shared.PeriodFrames == 480 && shared.Depth == 4);          // 2 x 10 ms, as Windows asks
     CHECK(PlanRing(1056 * 2 * 4, 2, 16).PeriodFrames == 352 && PlanRing(1056 * 2 * 4, 2, 16).Bytes == 1056 * 2 * 4);
+    // The exact size whenever some split gives it; a whole number of pages always has one.
+    const auto exact = [](UINT32 part, UINT32 fewest) { for (UINT32 n = fewest; part / n >= 240; n++) if (part % n == 0 && part / n <= 512 && part / n % 8 == 0) return true; return false; };
+    for (UINT32 bits : {16u, 32u})
+        for (UINT32 n : {0u, 1u, 2u})
+            for (UINT32 frames = 480; frames <= 192000; frames += 8)
+            {
+                const UINT32 parts = n ? n : 1, bytes = frames * bits / 4;
+                if (frames % parts || frames / parts < 240) continue;
+                const bool fits = exact(frames / parts, parts == 1 ? 2 : 1);
+                CHECK((PlanRing(bytes, n, bits).Bytes == bytes) == fits && (fits || bytes % 4096));
+            }
+    CHECK(PlanRing(4096 * 8, 0, 32).PeriodFrames == 512 && PlanRing(4800 * 8, 0, 32).PeriodFrames == 480);
+    CHECK(PlanRing(7680 * 8, 0, 32).PeriodFrames == 480);        // 15 x 512 would fit, too
     CHECK(PlanRing(882 * 4, 2, 16).Bytes == 896 * 4 && PlanRing(882 * 4, 2, 16).PeriodFrames == 448);
     CHECK(PlanRing(0xFFFFFFFF, 2, 32).Bytes == 192000 * 8);
     CHECK(!PlanRing(0, 2, 16).Bytes && !PlanRing(100, 2, 24).Bytes && !PlanRing(100, 9, 16).Bytes);
@@ -915,6 +932,7 @@ struct Rack
 {
     Phone P;
     MockGlink M;
+    AprHub Hub;
     std::unique_ptr<AudioDevice> D{new AudioDevice};
     std::vector<UINT8> Ring;
     UINT32 Bits = 32;
@@ -935,12 +953,13 @@ struct Rack
         M.dsp.onRead = [this](UINT64 address, UINT32 size) { P.AdspReads(address, size); };
         M.LinkUp();
         M.Sync();
-        D->Init({TestConfig, OnReport});
+        Hub.Init();
+        D->Init({TestConfig, OnReport}, &Hub);
     }
     ~Rack()
     {
         D->CloseStream();
-        CHECK(D->Release() == STATUS_SUCCESS);
+        CHECK(Hub.Shutdown() == STATUS_SUCCESS);
         M.Sync();
         CHECK(Quiet() && D->Diag().KeptBuffers == KeptExpected);
         D.reset();
@@ -1387,7 +1406,7 @@ static void TestStackUnconfirmedClose()
     r.M.holdCloseAck = true;                // GLINK never confirms the close
     r.D->CloseStream();
     CHECK(r.P.AmpsOff() && r.P.PinsRestored() && !g_contig);
-    CHECK(r.D->Release() == STATUS_DEVICE_BUSY && r.D->Diag().Release == STATUS_DEVICE_BUSY);
+    CHECK(r.Hub.Shutdown() == STATUS_DEVICE_BUSY && r.D->Diag().Release == STATUS_DEVICE_BUSY);
     r.Reports.clear();
     r.Open();
     r.Play();                               // no second channel on top of it
@@ -1396,7 +1415,10 @@ static void TestStackUnconfirmedClose()
     CHECK(r.WaitPeriods(5));                // the retry works
 }
 
-int main(int argc, char** argv)
+#ifndef EPIAUDIO_WAVERT_MAIN             // duplex_capture_test.cxx includes this file for its mocks
+#define EPIAUDIO_WAVERT_MAIN main
+#endif
+int EPIAUDIO_WAVERT_MAIN(int argc, char** argv)
 {
     timeBeginPeriod(1);
     SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);

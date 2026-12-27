@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: MIT
 //
-// EpiAudioProbe.sys (Akatsuki Project): bring-up probe for the speaker path of the
-// Nothing Phone (1). A plain WDM service driver with one control device. It checks
+// EpiAudioProbe.sys (Akatsuki Project): bring-up probe for the speakers and microphones
+// of the Nothing Phone (1). A plain WDM service driver with one control device. It checks
 //   - the APR channel to the ADSP over GLINK,
 //   - the PRIMARY_MI2S_RX port and its bit clock,
 //   - the two TFA9873 amplifiers on a bit-banged I2C bus,
 //   - whether the amplifiers lock to the bit clock,
 //   - and the APPS SMMU state of the audio stream (read only).
-// PlayTone() then plays a short stereo tone. It is the only request that shares memory
-// with the ADSP or turns an amplifier output stage on.
+// PlayTone() then plays a short stereo tone. It is the only request that turns an amplifier
+// output stage on. The microphone tests are in epi_mic_probe.hxx. PlayTone() and MicRecord()
+// are the only ones that share memory with the ADSP.
 //
 // Everything happens inside a request: between requests no GLINK channel is open,
 // no register is mapped and all pins are back in the state they were found in. The
@@ -17,6 +18,7 @@
 #ifndef EPIAP_HOST_TEST                 // probe_flow_test.cxx supplies its own kernel
 #include <ntddk.h>
 #include <wdmsec.h>
+extern "C" NTSYSAPI NTSTATUS NTAPI ZwFlushBuffersFile(HANDLE FileHandle, PIO_STATUS_BLOCK IoStatusBlock);   // ntifs.h only
 #endif
 #include "../epi_glink.hxx"
 #include "../epi_q6apr.hxx"
@@ -25,6 +27,8 @@
 #include "../epi_tlmm_audio.hxx"
 #include "../epi_tlmm_i2c.hxx"
 #include "../epi_tone.hxx"
+#include "../epi_lpass_tx.hxx"
+#include "../epi_wcd938x.hxx"
 #include "epi_audio_probe_ioctl.h"
 
 using namespace epi::audio;
@@ -93,6 +97,7 @@ PDEVICE_OBJECT g_Device;
 KMUTEX         g_Lock;                  // one request at a time; guards everything below
 BOOLEAN        g_Pinned;
 APR_SESSION    g_Session;
+volatile LONG  g_MicPowered;            // LPASS votes and clocks are on. Cleared for good when the ADSP goes away
 
 // Written by OnWriteDone(), at IRQL <= DISPATCH_LEVEL.
 struct TONE_STREAM
@@ -167,7 +172,8 @@ void TracePacket(const void* Data, size_t Size, UINT8 Rx)
         InterlockedExchange(&g_Session.LastDspStatus, (LONG)resultStatus);
     }
     // Keep room for the commands after a long stream.
-    if ((h->Opcode == EPI_ASM_DATA_CMD_WRITE_V2 || h->Opcode == EPI_ASM_DATA_EVENT_WRITE_DONE_V2) &&
+    if ((h->Opcode == EPI_ASM_DATA_CMD_WRITE_V2 || h->Opcode == EPI_ASM_DATA_EVENT_WRITE_DONE_V2 ||
+         h->Opcode == EPI_ASM_DATA_CMD_READ_V2 || h->Opcode == EPI_ASM_DATA_EVENT_READ_DONE_V2) &&
         InterlockedIncrement(&g_Session.DataPackets) > (LONG)kTracedDataPackets) return;
     const LONG index = InterlockedIncrement(&g_Session.TraceNext) - 1;
     if (index < 0 || index >= EPIAP_TRACE_MAX) return;
@@ -184,6 +190,7 @@ void TracePacket(const void* Data, size_t Size, UINT8 Rx)
 
 void OnLinkState(GLINK_LINK_INFO* Info, void*)  // with a GLINK spin lock held
 {
+    if (Info->LinkState != GLINK_LINK_UP) InterlockedExchange(&g_MicPowered, 0);
     InterlockedExchange(&g_Session.LinkUp, Info->LinkState == GLINK_LINK_UP);
     InterlockedExchange(&g_Session.LinkSeen, 1);
 }
@@ -196,6 +203,7 @@ void OnReceive(void*, const void* Data, size_t Size)
 
 void OnState(void*, BOOLEAN Connected)
 {
+    if (!Connected) InterlockedExchange(&g_MicPowered, 0);
     if (!Connected) InterlockedIncrement(&g_Session.Disconnects);
     InterlockedExchange(&g_Session.Connected, Connected);
     g_Session.Apr.SetOnline(Connected);
@@ -652,29 +660,36 @@ void OnWriteDone(void*, UINT8, UINT32 Token, UINT64 DspAddress, UINT32 Status)
 }
 
 // Contiguous, write-combined and below 4 GiB: bits 32..35 of an ADSP address select the stream.
-void* AllocateRing(EPIAP_TONE_RESULT* Out)
+void* AllocateShared(UINT32 Bytes, EPIAP_STEP* Step, UINT64* Pa)
 {
-    void* ring = nullptr;
-    (void)RunStep(&Out->Alloc, [&]() -> NTSTATUS {
+    void* memory = nullptr;
+    (void)RunStep(Step, [&]() -> NTSTATUS {
         PHYSICAL_ADDRESS low, high, boundary;
         low.QuadPart = 0;
         high.QuadPart = 0xFFFFFFFF;
         boundary.QuadPart = 0;
-        ring = MmAllocateContiguousMemorySpecifyCache(kRingBytes, low, high, boundary, MmWriteCombined);
-        if (!ring) return STATUS_INSUFFICIENT_RESOURCES;
-        const UINT64 pa = (UINT64)MmGetPhysicalAddress(ring).QuadPart;
-        Out->BufferPa = pa;
-        if (pa == 0 || (pa & 0xFFF) != 0 || pa + kRingBytes > 0x100000000ull)
+        memory = MmAllocateContiguousMemorySpecifyCache(Bytes, low, high, boundary, MmWriteCombined);
+        if (!memory) return STATUS_INSUFFICIENT_RESOURCES;
+        const UINT64 pa = (UINT64)MmGetPhysicalAddress(memory).QuadPart;
+        *Pa = pa;
+        if (pa == 0 || (pa & 0xFFF) != 0 || pa + Bytes > 0x100000000ull)
         {
-            MmFreeContiguousMemorySpecifyCache(ring, kRingBytes, MmWriteCombined);
-            ring = nullptr;
+            MmFreeContiguousMemorySpecifyCache(memory, Bytes, MmWriteCombined);
+            memory = nullptr;
             return STATUS_INVALID_ADDRESS;
         }
-        RtlZeroMemory(ring, kRingBytes);
-        Out->BufferBytes = kRingBytes;
-        Out->DspAddress = pa | kDspSidBit;
         return STATUS_SUCCESS;
     });
+    return memory;
+}
+
+void* AllocateRing(EPIAP_TONE_RESULT* Out)
+{
+    void* ring = AllocateShared(kRingBytes, &Out->Alloc, &Out->BufferPa);
+    if (!ring) return nullptr;
+    RtlZeroMemory(ring, kRingBytes);
+    Out->BufferBytes = kRingBytes;
+    Out->DspAddress = Out->BufferPa | kDspSidBit;
     return ring;
 }
 
@@ -967,7 +982,7 @@ template <class Result, class Test> NTSTATUS RunRequest(PIRP Irp, ULONG OutputLe
     out->Header.Pinned = g_Pinned;
     out->Header.ElapsedUs = Since(begin);
     KeReleaseMutex(&g_Lock, FALSE);
-    Irp->IoStatus.Information = sizeof(*out);
+    Irp->IoStatus.Information = out->Header.Size;
     return STATUS_SUCCESS;
 }
 
@@ -979,6 +994,8 @@ NTSTATUS RunTone(PIRP Irp, ULONG InputLength, ULONG OutputLength)
     if (in.Profile != EPIAP_TONE_RECEIVER && in.Profile != EPIAP_TONE_SPEAKER) return STATUS_INVALID_PARAMETER;
     return RunRequest<EPIAP_TONE_RESULT>(Irp, OutputLength, [&in](EPIAP_TONE_RESULT* Out) { PlayTone(in, Out); });
 }
+
+#include "epi_mic_probe.hxx"
 
 NTSTATUS Complete(PIRP Irp, NTSTATUS Status)
 {
@@ -1001,6 +1018,7 @@ static NTSTATUS DispatchControl(PDEVICE_OBJECT, PIRP Irp)
 {
     const PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
     const ULONG length = sp->Parameters.DeviceIoControl.OutputBufferLength;
+    const ULONG input = sp->Parameters.DeviceIoControl.InputBufferLength;
     Irp->IoStatus.Information = 0;
     // Another driver could send this at a raised IRQL; the tests sleep.
     if (KeGetCurrentIrql() != PASSIVE_LEVEL) return Complete(Irp, STATUS_INVALID_DEVICE_STATE);
@@ -1011,8 +1029,13 @@ static NTSTATUS DispatchControl(PDEVICE_OBJECT, PIRP Irp)
     case IOCTL_EPIAUDIO_PROBE_TFA:     return Complete(Irp, RunRequest<EPIAP_TFA_RESULT>(Irp, length, ProbeTfa));
     case IOCTL_EPIAUDIO_TEST_PLL_LOCK: return Complete(Irp, RunRequest<EPIAP_PLL_RESULT>(Irp, length, TestPllLock));
     case IOCTL_EPIAUDIO_CHECK_SMMU:    return Complete(Irp, RunRequest<EPIAP_SMMU_RESULT>(Irp, length, CheckSmmu));
-    case IOCTL_EPIAUDIO_PLAY_TONE:
-        return Complete(Irp, RunTone(Irp, sp->Parameters.DeviceIoControl.InputBufferLength, length));
+    case IOCTL_EPIAUDIO_PLAY_TONE:     return Complete(Irp, RunTone(Irp, input, length));
+    case IOCTL_EPIAUDIO_MIC_POWER:     return Complete(Irp, RunRequest<EPIAP_MIC_POWER_RESULT>(Irp, length, MicPower));
+    case IOCTL_EPIAUDIO_MIC_VOTE:      return Complete(Irp, RunRequest<EPIAP_MIC_VOTE_RESULT>(Irp, length, MicVote));
+    case IOCTL_EPIAUDIO_MIC_REGS:      return Complete(Irp, RunRequest<EPIAP_MIC_REGS_RESULT>(Irp, length, MicRegs));
+    case IOCTL_EPIAUDIO_MIC_SWR:       return Complete(Irp, RunMicBus(Irp, input, length, FALSE));
+    case IOCTL_EPIAUDIO_MIC_CODEC:     return Complete(Irp, RunMicBus(Irp, input, length, TRUE));
+    case IOCTL_EPIAUDIO_MIC_RECORD:    return Complete(Irp, RunMicRecord(Irp, input, length));
     default:                           return Complete(Irp, STATUS_INVALID_DEVICE_REQUEST);
     }
 }

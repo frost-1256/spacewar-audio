@@ -21,20 +21,17 @@ LARGE_INTEGER RelativeUs(UINT64 us)
 
 } // namespace
 
-void AudioDevice::Init(const AudioDeviceHost& host)
+void StreamDevice::InitPump()
 {
-    host_ = host;
     KeInitializeSpinLock(&lock_);
     KeInitializeEvent(&wake_, SynchronizationEvent, FALSE);
     KeInitializeEvent(&idle_, NotificationEvent, TRUE);
-    hw_.Init(&wake_);
-    engine_.Init(this, &hw_, &volume_);
 }
 
 // ---------------------------------------------------------------------------------------
-// IAudioPlatform
+// IAudioPlatform, for both devices
 // ---------------------------------------------------------------------------------------
-UINT64 AudioDevice::NowUs()
+UINT64 StreamDevice::NowUs()
 {
     LARGE_INTEGER frequency;
     const LARGE_INTEGER counter = KeQueryPerformanceCounter(&frequency);
@@ -43,42 +40,32 @@ UINT64 AudioDevice::NowUs()
     return ticks / rate * 1000000 + ticks % rate * 1000000 / rate;
 }
 
-UINT8 AudioDevice::Lock()
+UINT8 StreamDevice::Lock()
 {
     KIRQL irql;
     KeAcquireSpinLock(&lock_, &irql);
     return irql;
 }
 
-void AudioDevice::Unlock(UINT8 state) { KeReleaseSpinLock(&lock_, state); }
-void AudioDevice::SignalClient(void* event) { KeSetEvent(static_cast<KEVENT*>(event), IO_NO_INCREMENT, FALSE); }
-void AudioDevice::WakePump() { KeSetEvent(&wake_, IO_NO_INCREMENT, FALSE); }
-
-AudioConfig AudioDevice::ReadConfig()
-{
-    return host_.ReadConfig ? host_.ReadConfig() : AudioConfig{kCeilingDefaultNegDb, false, true};
-}
-
-void AudioDevice::Report(EngineEvent event, HwStatus status)
-{
-    if (host_.Report) host_.Report(*this, event, status);
-}
+void StreamDevice::Unlock(UINT8 state) { KeReleaseSpinLock(&lock_, state); }
+void StreamDevice::SignalClient(void* event) { KeSetEvent(static_cast<KEVENT*>(event), IO_NO_INCREMENT, FALSE); }
+void StreamDevice::WakePump() { KeSetEvent(&wake_, IO_NO_INCREMENT, FALSE); }
 
 // ---------------------------------------------------------------------------------------
 // Pump thread
 // ---------------------------------------------------------------------------------------
-void AudioDevice::ThreadEntry(void* context)
+void StreamDevice::ThreadEntry(void* context)
 {
-    static_cast<AudioDevice*>(context)->ThreadMain();
+    static_cast<StreamDevice*>(context)->ThreadMain();
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
 
-void AudioDevice::ThreadMain()
+void StreamDevice::ThreadMain()
 {
     (void)KeSetPriorityThread(KeGetCurrentThread(), LOW_REALTIME_PRIORITY);     // a late refill is audible
     for (;;) {
-        const UINT32 wait = engine_.Pump();
-        if (engine_.Idle()) {
+        const UINT32 wait = PumpOnce();
+        if (PumpIdle()) {
             // Only this thread switches the hardware on, so this holds until the next Pump().
             KeSetEvent(&idle_, IO_NO_INCREMENT, FALSE);
             if (wait && InterlockedCompareExchange(&exit_, 0, 0)) return;
@@ -87,9 +74,9 @@ void AudioDevice::ThreadMain()
     }
 }
 
-void AudioDevice::TimerFired(PEX_TIMER, void* context) { static_cast<AudioDevice*>(context)->WakePump(); }
+void StreamDevice::TimerFired(PEX_TIMER, void* context) { static_cast<StreamDevice*>(context)->WakePump(); }
 
-void AudioDevice::Wait(UINT32 us)
+void StreamDevice::Wait(UINT32 us)
 {
     if (us == kPumpForever) {
         (void)KeWaitForSingleObject(&wake_, Executive, KernelMode, FALSE, nullptr);
@@ -110,10 +97,10 @@ void AudioDevice::Wait(UINT32 us)
 // ---------------------------------------------------------------------------------------
 // Stream and power
 // ---------------------------------------------------------------------------------------
-NTSTATUS AudioDevice::OpenStream(UINT32 bitsPerSample)
+NTSTATUS StreamDevice::OpenStream(const StreamFormat& format)
 {
     if (thread_) return STATUS_DEVICE_BUSY;
-    if (!engine_.SetFormat(bitsPerSample)) return STATUS_INVALID_PARAMETER;
+    if (!SetFormat(format)) return STATUS_INVALID_PARAMETER;
     InterlockedExchange(&exit_, 0);
     KeClearEvent(&wake_);
     timer_ = ExAllocateTimer(TimerFired, this, EX_TIMER_HIGH_RESOLUTION);       // without it waits are coarser
@@ -134,33 +121,101 @@ NTSTATUS AudioDevice::OpenStream(UINT32 bitsPerSample)
     return status;
 }
 
-void AudioDevice::CloseStream()
+void StreamDevice::CloseStream()
 {
-    engine_.SetState(StreamState::Stop);
-    engine_.DetachRing();
-    engine_.RemoveAllEvents();
+    Client().SetState(StreamState::Stop);
+    Client().DetachRing();
+    Client().RemoveAllEvents();
     if (!thread_) return;
     InterlockedExchange(&exit_, 1);
     WakePump();
     (void)KeWaitForSingleObject(thread_, Executive, KernelMode, FALSE, nullptr);
     ObDereferenceObject(InterlockedExchangePointer(&thread_, nullptr));
-    KeSetEvent(&idle_, IO_NO_INCREMENT, FALSE);     // for a SetPower() that saw the thread but missed its last word
+    KeSetEvent(&idle_, IO_NO_INCREMENT, FALSE);     // for a RequestPower() that saw the thread but missed its last word
     if (timer_) (void)ExDeleteTimer(timer_, TRUE, TRUE, nullptr);
     timer_ = nullptr;
 }
 
-void AudioDevice::SetPower(bool on)
+void StreamDevice::RequestPower(bool on)
 {
-    engine_.SetPower(on);
+    Client().SetPower(on);
     if (on) return;
     KeClearEvent(&idle_);
-    if (!thread_) {
-        KeSetEvent(&idle_, IO_NO_INCREMENT, FALSE);
-        return;
-    }
-    WakePump();                             // the thread confirms, also when it was idle
+    if (thread_) WakePump();                // the thread confirms, also when it was idle
+    else KeSetEvent(&idle_, IO_NO_INCREMENT, FALSE);
+}
+
+void StreamDevice::WaitPowerOff()
+{
     LARGE_INTEGER due = RelativeUs(kPowerOffLimitMs * 1000ull);
     (void)KeWaitForSingleObject(&idle_, Executive, KernelMode, FALSE, &due);
+}
+
+// ---------------------------------------------------------------------------------------
+// Speakers
+// ---------------------------------------------------------------------------------------
+void AudioDevice::Init(const AudioDeviceHost& host, AprHub* hub)
+{
+    InitPump();
+    host_ = host;
+    hw_.Init(&wake_, hub);
+    engine_.Init(this, &hw_, &volume_);
+}
+
+AudioConfig AudioDevice::ReadConfig()
+{
+    return host_.ReadConfig ? host_.ReadConfig() : AudioConfig{kCeilingDefaultNegDb, false, true};
+}
+
+void AudioDevice::Report(EngineEvent event, HwStatus status)
+{
+    if (host_.Report) host_.Report(*this, event, status);
+}
+
+// ---------------------------------------------------------------------------------------
+// Microphones
+// ---------------------------------------------------------------------------------------
+void CaptureDevice::Init(const CaptureDeviceHost& host, AprHub* hub)
+{
+    InitPump();
+    host_ = host;
+    hw_.Init(&wake_, hub);
+    engine_.Init(this, &hw_, &volume_);
+}
+
+CaptureConfig CaptureDevice::ReadCaptureConfig()
+{
+    return host_.ReadConfig ? host_.ReadConfig() : kMicConfigDefault;
+}
+
+void CaptureDevice::Report(EngineEvent event, HwStatus status)
+{
+    if (host_.Report) host_.Report(*this, event, status);
+}
+
+// ---------------------------------------------------------------------------------------
+// Both
+// ---------------------------------------------------------------------------------------
+void AudioCore::Init(const AudioDeviceHost& speaker, const CaptureDeviceHost& mic)
+{
+    hub_.Init();
+    speaker_.Init(speaker, &hub_);
+    mic_.Init(mic, &hub_);
+}
+
+void AudioCore::SetPower(bool on)
+{
+    speaker_.RequestPower(on);
+    mic_.RequestPower(on);
+    if (on) return;
+    speaker_.WaitPowerOff();
+    mic_.WaitPowerOff();
+}
+
+void AudioCore::CloseStreams()
+{
+    speaker_.CloseStream();
+    mic_.CloseStream();
 }
 
 } // namespace audio
