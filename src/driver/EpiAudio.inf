@@ -1,0 +1,100 @@
+; SPDX-License-Identifier: MIT
+; EpiAudio.inf - Akatsuki Project audio driver for the speakers of the Nothing Phone (1) "spacewar" (SM7325)
+;
+; ROOT\EPIAUDIO : devnode made by hand (devcon install, devgen), for tests with an unchanged DSDT
+; ACPI\AKAT0002 : amplifier device of the Akatsuki DSDT
+; Use only one of them at a time: the second device does not start.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = MEDIA
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+DriverVer   = 12/27/2026,1.0.0.4
+CatalogFile = epiaudio.cat
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+EpiAudio.sys = 1
+
+[DestinationDirs]
+EpiAudio.CopyFiles = 13
+
+[Manufacturer]
+%ProviderName% = EpiAudio, NTarm64.10.0...16299
+
+[EpiAudio.NTarm64.10.0...16299]
+%DeviceDesc% = EpiAudio_Device, ROOT\EPIAUDIO
+%DeviceDesc% = EpiAudio_Device, ACPI\AKAT0002
+
+[EpiAudio_Device.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = EpiAudio.CopyFiles
+AddReg    = EpiAudio.AddReg
+
+[EpiAudio.CopyFiles]
+EpiAudio.sys
+
+[EpiAudio.AddReg]
+HKR,,AssociatedFilters,,"wdmaud,swmidi,redbook"
+HKR,,Driver,,EpiAudio.sys
+; Seconds without a running stream until PortCls puts the device into D3, on battery and on AC.
+HKR,PowerSettings,ConservationIdleTime,1,01,00,00,00
+HKR,PowerSettings,PerformanceIdleTime,1,01,00,00,00
+HKR,PowerSettings,IdlePowerState,1,03,00,00,00
+
+; The reference strings are the names given to PcRegisterSubdevice().
+[EpiAudio_Device.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,    "Wave",     EpiAudio.Wave
+AddInterface = %KSCATEGORY_RENDER%,   "Wave",     EpiAudio.Wave
+AddInterface = %KSCATEGORY_REALTIME%, "Wave",     EpiAudio.Wave
+AddInterface = %KSCATEGORY_AUDIO%,    "Topology", EpiAudio.Topology
+AddInterface = %KSCATEGORY_TOPOLOGY%, "Topology", EpiAudio.Topology
+
+[EpiAudio.Wave]
+AddReg = EpiAudio.Wave.AddReg
+[EpiAudio.Wave.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%DeviceDesc%
+
+[EpiAudio.Topology]
+AddReg = EpiAudio.Topology.AddReg
+[EpiAudio.Topology.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%TopologyName%
+
+[EpiAudio_Device.NT.Services]
+AddService = EpiAudio, 0x00000002, EpiAudio.Service
+
+[EpiAudio.Service]
+DisplayName   = %ServiceName%
+ServiceType   = 1       ; SERVICE_KERNEL_DRIVER
+StartType     = 3       ; SERVICE_DEMAND_START
+ErrorControl  = 1       ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\EpiAudio.sys
+AddReg        = EpiAudio.Service.AddReg
+
+; Existing values are kept (0x00010003: REG_DWORD, no overwrite). Read before every playback.
+;   MaxCeilingNegDb     level of a full-scale sample at 100 % volume, in dB below full scale, 0..48
+;   UseReceiverProfile  1: both amplifiers without the boost converter, much quieter
+;   ProtectEnable       0: no speaker protection (high-pass, thermal governor, peak limiter)
+[EpiAudio.Service.AddReg]
+HKR,Parameters,MaxCeilingNegDb,0x00010003,12
+HKR,Parameters,UseReceiverProfile,0x00010003,0
+HKR,Parameters,ProtectEnable,0x00010003,1
+
+[Strings]
+ProviderName = "spacewar-woa"
+DiskName     = "TFA9873 Audio Install Disk"
+DeviceDesc   = "TFA9873 Audio"
+TopologyName = "TFA9873 Audio Topology"
+ServiceName  = "TFA9873 Audio (WaveRT)"
+Proxy.CLSID          = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO     = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER    = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME  = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY  = "{DDA54A40-1E4C-11D1-A050-405705C10000}"

@@ -1,0 +1,15 @@
+# Build outputs & binaries (never commit compiled drivers, catalogs, or symbols)
+build/
+*.sys
+*.exe
+*.dll
+*.pdb
+*.obj
+*.lib
+*.exp
+*.cat
+*.ilk
+*.log
+*.etl
+*.dmp
+.vs/
