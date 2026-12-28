@@ -365,11 +365,11 @@ public:
     TlmmProbeMmio(const TlmmProbeMmio&) = delete;
     TlmmProbeMmio& operator=(const TlmmProbeMmio&) = delete;
 
-    NTSTATUS Map()
+    NTSTATUS Map(bool legacyI2c = true)
     {
-        if (!i2c_) i2c_ = MapPins(kPinTfaSda, kI2cPins);
+        if (legacyI2c && !i2c_) i2c_ = MapPins(kPinTfaSda, kI2cPins);
         if (!audio_) audio_ = MapPins(kPinMi2sSck, kAudioPins);
-        if (i2c_ && audio_) return STATUS_SUCCESS;
+        if ((!legacyI2c || i2c_) && audio_) return STATUS_SUCCESS;
         Unmap();
         return STATUS_INSUFFICIENT_RESOURCES;
     }

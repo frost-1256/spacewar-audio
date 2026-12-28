@@ -5,7 +5,7 @@
 // the one that EpiAudioProbe.sys ("tone") has run on the phone.
 //
 // Between Stop() and the next Start() it does not use the hub, no register is mapped and
-// all pins are back in the state they were found in. The exception is a sample buffer
+// all locally claimed pins are back in the state they were found in. The exception is a sample buffer
 // that the ADSP did not give back (never freed).
 //
 // Kernel primitives only, so the host tests can run it on their shim. The object must
@@ -16,7 +16,7 @@
 #include "epi_smmu.hxx"
 #include "epi_tfa9873.hxx"
 #include "epi_tlmm_audio.hxx"
-#include "epi_tlmm_i2c.hxx"
+#include "epi_i2c_tfa.hxx"
 
 namespace epi {
 namespace audio {
@@ -51,12 +51,12 @@ struct HwDiag {
 
 class SpeakerHw final : public ISpeakerHw, private AprUser {
 public:
-    SpeakerHw() : pins_(mmio_), i2c_(mmio_, delay_), bus_(i2c_, pins_, delay_) {}
+    SpeakerHw() : pins_(mmio_), i2c_(mmio_, delay_), legacy_(i2c_, pins_, delay_), bus_(legacy_, i2c_) {}
     SpeakerHw(const SpeakerHw&) = delete;
     SpeakerHw& operator=(const SpeakerHw&) = delete;
 
     // `wake` is set whenever Completed() or Health() may have changed.
-    void Init(KEVENT* wake, AprHub* hub) { wake_ = wake; hub_ = hub; }
+    void Init(KEVENT* wake, AprHub* hub);
 
     HwStatus Start(const HwStart& start, const volatile LONG* abort) override;
     INT32* Slot(UINT32 sequence) override;
@@ -95,7 +95,8 @@ private:
     Mmio mmio_;
     TlmmAudioPins<Mmio> pins_;
     TlmmI2cBus<Mmio, KernelDelay> i2c_;
-    TlmmTfaBus<Mmio, KernelDelay> bus_;
+    TlmmTfaBus<Mmio, KernelDelay> legacy_;
+    EpiI2cTfaBus<TfaTarget, decltype(legacy_), decltype(i2c_)> bus_;
     TfaPair amps_;
 
     // What has to be undone. A command that timed out may have been executed.

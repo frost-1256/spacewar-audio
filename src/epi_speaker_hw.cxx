@@ -78,6 +78,13 @@ HwStatus SpeakerHw::Health()
 // ---------------------------------------------------------------------------------------
 // Start
 // ---------------------------------------------------------------------------------------
+void SpeakerHw::Init(KEVENT* wake, AprHub* hub)
+{
+    wake_ = wake;
+    hub_ = hub;
+    bus_.Startup(NowMs() * 1000);
+}
+
 HwStatus SpeakerHw::Start(const HwStart& start, const volatile LONG* abort)
 {
     const UINT64 begin = NowMs();
@@ -163,7 +170,7 @@ HwStatus SpeakerHw::JoinHub(const volatile LONG* abort)
 HwStatus SpeakerHw::StartPort()
 {
     diag_.Step = HwStep::Pins;
-    diag_.Code = mmio_.Map();
+    diag_.Code = mmio_.Map(bus_.Select(NowMs() * 1000));
     if (!NT_SUCCESS(diag_.Code)) return HwStatus::PinsFailed;
     pinsMapped_ = true;
     if (!pins_.Save() || !pins_.EnableMi2s()) return HwStatus::PinsFailed;
@@ -194,7 +201,7 @@ HwStatus SpeakerHw::StartAmps(bool receiver, const volatile LONG* abort)
     if (Load(abort)) return HwStatus::Aborted;
     diag_.Step = HwStep::I2c;
     busBegun_ = true;
-    diag_.Code = static_cast<INT32>(i2c_.Begin());
+    diag_.Code = static_cast<INT32>(bus_.Begin());
     if (diag_.Code) return HwStatus::AmpFailed;
     ResetAmps();
 
@@ -285,7 +292,8 @@ void SpeakerHw::Stop()
     diag_.LastWriteStatus = static_cast<UINT32>(Load(&lastWriteStatus_));   // the close below adds its own
     StopAmps();
     CloseStream();
-    if (busBegun_) i2c_.End();
+    if (busBegun_) bus_.End();
+    if (bus_.client.Connected()) bus_.client.Close();
     busBegun_ = false;
     StopPort();
     if (pinsMapped_) {

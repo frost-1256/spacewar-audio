@@ -1,7 +1,7 @@
 @echo off
 rem Builds and runs the host tests. Never touches device hardware.
-rem   build_host_tests.cmd            all nine, one after the other
-rem   build_host_tests.cmd NAME       one of q6apr_test, tfa9873_test, tlmm_i2c_test, probe_flow_test,
+rem   build_host_tests.cmd            all ten, one after the other
+rem   build_host_tests.cmd NAME       one of epii2c_tfa_test, q6apr_test, tfa9873_test, tlmm_i2c_test, probe_flow_test,
 rem                                   wavert_engine_test, portcls_glue_test, protect_test, mic_probe_test, duplex_capture_test
 rem   build_host_tests.cmd NAME PART  only the tests of NAME whose name contains PART (probe_flow_test, wavert_engine_test, protect_test, mic_probe_test, duplex_capture_test)
 rem Each test has its own output directory, so several can run at the same time.
@@ -19,7 +19,7 @@ if not defined TFA_CNT set "TFA_CNT=%ROOT%\..\stock-rom\vx\firmware\tfa98xx.cnt"
 if not exist "%TFA_CNT%" set "TFA_CNT="
 set "TESTS=%~1"
 set "PART=%~2"
-if not defined TESTS set "TESTS=q6apr_test tfa9873_test tlmm_i2c_test probe_flow_test wavert_engine_test portcls_glue_test protect_test mic_probe_test duplex_capture_test"
+if not defined TESTS set "TESTS=epii2c_tfa_test q6apr_test tfa9873_test tlmm_i2c_test probe_flow_test wavert_engine_test portcls_glue_test protect_test mic_probe_test duplex_capture_test"
 for %%T in (%TESTS%) do call :run %%T || exit /b 1
 echo HOST_TESTS_OK: %TESTS%
 exit /b 0
@@ -41,10 +41,10 @@ exit /b 0
 rem The driver itself with the kernel headers, but for x64 and with stubs below it.
 :glue
 set "KM=%KIT%\Include\10.0.28000.0"
-set "GLUE=/nologo /c /MP /W4 /WX /O2 /Zi /std:c++17 /permissive- /utf-8 /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DPOOL_ZERO_DOWN_LEVEL_SUPPORT=0 /D_KERNEL_MODE /D_DataSynchronizationBarrier=_mm_mfence"
+set "GLUE=/nologo /c /MP /W4 /WX /O2 /Zi /std:c++17 /permissive- /utf-8 /external:W0 /D_AMD64_ /DAMD64 /D_WIN64 /D_WIN32_WINNT=0x0A00 /DNTDDI_VERSION=0x0A00000C /DPOOL_ZERO_DOWN_LEVEL_SUPPORT=0 /D_KERNEL_MODE /DEPI_AUDIO_HOST_GLUE /D_DataSynchronizationBarrier=_mm_mfence"
 setlocal
 set "INCLUDE="
-cl %GLUE% /GS- /X /external:I "%KM%\km" /external:I "%KM%\km\crt" /external:I "%KM%\shared" /Fo"%OUT%\\" /Fd"%OUT%\glue.pdb" ^
+cl %GLUE% /GS- /X /external:I "%KM%\km" /external:I "%KM%\km\crt" /external:I "%KM%\shared" /external:I "%VCToolsInstallDir%include" /Fo"%OUT%\\" /Fd"%OUT%\glue.pdb" ^
  "%ROOT%\src\driver\driver.cxx" "%ROOT%\src\driver\wave.cxx" "%ROOT%\src\driver\topology.cxx" "%ROOT%\src\epi_audio_device.cxx" ^
  "%ROOT%\src\epi_audio_engine.cxx" "%ROOT%\src\epi_capture_engine.cxx" "%ROOT%\src\epi_stream_client.cxx" ^
  "%ROOT%\src\epi_speaker_hw.cxx" "%ROOT%\src\epi_mic_hw.cxx" "%ROOT%\src\epi_apr_hub.cxx" "%ROOT%\src\epi_glink.cxx" "%ROOT%\src\epi_q6apr.cxx" ^
