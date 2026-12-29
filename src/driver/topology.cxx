@@ -2,8 +2,15 @@
 //
 // Topology miniports. The nodes only store their settings in VolumeState; the pump threads
 // apply them in software.
-//   "Topology"      bridge pin -> volume -> mute -> speaker pin
-//   "TopologyMic"   microphone pin -> volume -> mute -> bridge pin
+//   "Topology"            bridge pin -> volume -> mute -> speaker pin (static jack)
+//   "TopologyMic"         microphone pin -> volume -> mute -> bridge pin (static jack)
+//   "TopologyHeadphones"  bridge pin -> volume -> mute -> headphones pin (dynamic jack)
+//   "TopologyHeadsetMic"  headset mic pin -> volume -> mute -> bridge pin (dynamic jack)
+//
+// Dynamic jack endpoints expose:
+//   - KSPROPERTY_JACK_DESCRIPTION   (live IsConnected, initially FALSE)
+//   - KSPROPERTY_JACK_DESCRIPTION2  (JACKDESC2_PRESENCE_DETECT_CAPABILITY = 0x1)
+//   - KSEVENT_PINCAPS_JACKINFOCHANGE (KSEVENTSETID_PinCapsChange via IPortEvents)
 #include "epi_audio_driver.hxx"
 
 using namespace epi::audio;
@@ -19,21 +26,16 @@ NTSTATUS VolumeHandler(PPCPROPERTY_REQUEST request);
 NTSTATUS MuteHandler(PPCPROPERTY_REQUEST request);
 NTSTATUS CpuHandler(PPCPROPERTY_REQUEST request);
 NTSTATUS JackHandler(PPCPROPERTY_REQUEST request);
-NTSTATUS MicJackHandler(PPCPROPERTY_REQUEST request);
+NTSTATUS JackDescription2Handler(PPCPROPERTY_REQUEST request);
+NTSTATUS JackEventHandler(PPCEVENT_REQUEST request);
 
 KSDATARANGE g_BridgeRange = {sizeof(KSDATARANGE), 0, 0, 0, STATICGUIDOF(KSDATAFORMAT_TYPE_AUDIO), STATICGUIDOF(KSDATAFORMAT_SUBTYPE_ANALOG),
                              STATICGUIDOF(KSDATAFORMAT_SPECIFIER_NONE)};
 PKSDATARANGE g_BridgeRanges[] = {&g_BridgeRange};
 
-const PCPIN_DESCRIPTOR g_Pins[] = {
-    {0, 0, 0, nullptr,
-     {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_IN, KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, nullptr, 0}},
-    {0, 0, 0, nullptr,
-     {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE, &KSNODETYPE_SPEAKER, nullptr, 0}},
-};
-
 constexpr ULONG kGetSet = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_SET | KSPROPERTY_TYPE_BASICSUPPORT;
 constexpr ULONG kGet = KSPROPERTY_TYPE_GET | KSPROPERTY_TYPE_BASICSUPPORT;
+
 const PCPROPERTY_ITEM g_VolumeProperties[] = {
     {&KSPROPSETID_Audio, KSPROPERTY_AUDIO_VOLUMELEVEL, kGetSet, VolumeHandler},
     {&KSPROPSETID_Audio, KSPROPERTY_AUDIO_CPU_RESOURCES, kGet, CpuHandler},
@@ -42,13 +44,32 @@ const PCPROPERTY_ITEM g_MuteProperties[] = {
     {&KSPROPSETID_Audio, KSPROPERTY_AUDIO_MUTE, kGetSet, MuteHandler},
     {&KSPROPSETID_Audio, KSPROPERTY_AUDIO_CPU_RESOURCES, kGet, CpuHandler},
 };
-const PCPROPERTY_ITEM g_FilterProperties[] = {
+const PCPROPERTY_ITEM g_JackFilterProperties[] = {
     {&KSPROPSETID_Jack, KSPROPERTY_JACK_DESCRIPTION, kGet, JackHandler},
+    {&KSPROPSETID_Jack, KSPROPERTY_JACK_DESCRIPTION2, kGet, JackDescription2Handler},
 };
+const PCEVENT_ITEM g_JackEvents[] = {
+    {&KSEVENTSETID_PinCapsChange, KSEVENT_PINCAPS_JACKINFOCHANGE,
+     PCEVENT_ITEM_FLAG_ENABLE | PCEVENT_ITEM_FLAG_BASICSUPPORT, JackEventHandler},
+};
+
 DEFINE_PCAUTOMATION_TABLE_PROP(g_VolumeAutomation, g_VolumeProperties);
 DEFINE_PCAUTOMATION_TABLE_PROP(g_MuteAutomation, g_MuteProperties);
-DEFINE_PCAUTOMATION_TABLE_PROP(g_FilterAutomation, g_FilterProperties);
+DEFINE_PCAUTOMATION_TABLE_PROP(g_StaticFilterAutomation, g_JackFilterProperties);
+DEFINE_PCAUTOMATION_TABLE_PROP_EVENT(g_DynamicFilterAutomation, g_JackFilterProperties, g_JackEvents);
+DEFINE_PCAUTOMATION_TABLE_EVENT(g_JackPinAutomation, g_JackEvents);
 
+const GUID g_Categories[] = {STATICGUIDOF(KSCATEGORY_AUDIO), STATICGUIDOF(KSCATEGORY_TOPOLOGY)};
+
+// ---------------------------------------------------------------------------------------
+// Speakers (static integrated device)
+// ---------------------------------------------------------------------------------------
+const PCPIN_DESCRIPTOR g_Pins[] = {
+    {0, 0, 0, nullptr,
+     {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_IN, KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, nullptr, 0}},
+    {0, 0, 0, nullptr,
+     {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE, &KSNODETYPE_SPEAKER, nullptr, 0}},
+};
 const PCNODE_DESCRIPTOR g_Nodes[] = {
     {0, &g_VolumeAutomation, &KSNODETYPE_VOLUME, &KSAUDFNAME_MASTER_VOLUME},
     {0, &g_MuteAutomation, &KSNODETYPE_MUTE, &KSAUDFNAME_MASTER_MUTE},
@@ -58,21 +79,19 @@ const PCCONNECTION_DESCRIPTOR g_Connections[] = {       // on a node, pin 1 is t
     {kNodeVolume, 0, kNodeMute, 1},
     {kNodeMute, 0, PCFILTER_NODE, kTopologyPinSpeaker},
 };
-const GUID g_Categories[] = {STATICGUIDOF(KSCATEGORY_AUDIO), STATICGUIDOF(KSCATEGORY_TOPOLOGY)};
 PCFILTER_DESCRIPTOR g_Filter = {
-    0, &g_FilterAutomation, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(g_Pins), g_Pins, sizeof(PCNODE_DESCRIPTOR), SIZEOF_ARRAY(g_Nodes), g_Nodes,
+    0, &g_StaticFilterAutomation, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(g_Pins), g_Pins, sizeof(PCNODE_DESCRIPTOR), SIZEOF_ARRAY(g_Nodes), g_Nodes,
     SIZEOF_ARRAY(g_Connections), g_Connections, SIZEOF_ARRAY(g_Categories), g_Categories};
 
+// ---------------------------------------------------------------------------------------
+// Internal Microphones (static integrated device)
+// ---------------------------------------------------------------------------------------
 const PCPIN_DESCRIPTOR g_MicPins[] = {
     {0, 0, 0, nullptr,
      {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_IN, KSPIN_COMMUNICATION_NONE, &KSNODETYPE_MICROPHONE, nullptr, 0}},
     {0, 0, 0, nullptr,
      {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, nullptr, 0}},
 };
-const PCPROPERTY_ITEM g_MicFilterProperties[] = {
-    {&KSPROPSETID_Jack, KSPROPERTY_JACK_DESCRIPTION, kGet, MicJackHandler},
-};
-DEFINE_PCAUTOMATION_TABLE_PROP(g_MicFilterAutomation, g_MicFilterProperties);
 const PCNODE_DESCRIPTOR g_MicNodes[] = {
     {0, &g_VolumeAutomation, &KSNODETYPE_VOLUME, &KSAUDFNAME_MIC_VOLUME},
     {0, &g_MuteAutomation, &KSNODETYPE_MUTE, &KSAUDFNAME_MIC_MUTE},
@@ -83,8 +102,34 @@ const PCCONNECTION_DESCRIPTOR g_MicConnections[] = {
     {kNodeMute, 0, PCFILTER_NODE, kMicTopologyPinBridge},
 };
 PCFILTER_DESCRIPTOR g_MicFilter = {
-    0, &g_MicFilterAutomation, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(g_MicPins), g_MicPins, sizeof(PCNODE_DESCRIPTOR), SIZEOF_ARRAY(g_MicNodes),
+    0, &g_StaticFilterAutomation, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(g_MicPins), g_MicPins, sizeof(PCNODE_DESCRIPTOR), SIZEOF_ARRAY(g_MicNodes),
     g_MicNodes, SIZEOF_ARRAY(g_MicConnections), g_MicConnections, SIZEOF_ARRAY(g_Categories), g_Categories};
+
+// ---------------------------------------------------------------------------------------
+// USB-C Analog Headphones (dynamic jack presence detection)
+// ---------------------------------------------------------------------------------------
+const PCPIN_DESCRIPTOR g_HeadphonesPins[] = {
+    {0, 0, 0, nullptr,
+     {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_IN, KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, nullptr, 0}},
+    {0, 0, 0, &g_JackPinAutomation,
+     {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE, &KSNODETYPE_HEADPHONES, nullptr, 0}},
+};
+PCFILTER_DESCRIPTOR g_HeadphonesFilter = {
+    0, &g_DynamicFilterAutomation, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(g_HeadphonesPins), g_HeadphonesPins, sizeof(PCNODE_DESCRIPTOR),
+    SIZEOF_ARRAY(g_Nodes), g_Nodes, SIZEOF_ARRAY(g_Connections), g_Connections, SIZEOF_ARRAY(g_Categories), g_Categories};
+
+// ---------------------------------------------------------------------------------------
+// USB-C Analog Headset Microphone (dynamic jack presence detection)
+// ---------------------------------------------------------------------------------------
+const PCPIN_DESCRIPTOR g_HeadsetMicPins[] = {
+    {0, 0, 0, &g_JackPinAutomation,
+     {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_IN, KSPIN_COMMUNICATION_NONE, &KSNODETYPE_HEADSET_MICROPHONE, nullptr, 0}},
+    {0, 0, 0, nullptr,
+     {0, nullptr, 0, nullptr, SIZEOF_ARRAY(g_BridgeRanges), g_BridgeRanges, KSPIN_DATAFLOW_OUT, KSPIN_COMMUNICATION_NONE, &KSCATEGORY_AUDIO, nullptr, 0}},
+};
+PCFILTER_DESCRIPTOR g_HeadsetMicFilter = {
+    0, &g_DynamicFilterAutomation, sizeof(PCPIN_DESCRIPTOR), SIZEOF_ARRAY(g_HeadsetMicPins), g_HeadsetMicPins, sizeof(PCNODE_DESCRIPTOR),
+    SIZEOF_ARRAY(g_MicNodes), g_MicNodes, SIZEOF_ARRAY(g_MicConnections), g_MicConnections, SIZEOF_ARRAY(g_Categories), g_Categories};
 
 class TopologyMiniport final : public IMiniportTopology, public CUnknown {
 public:
@@ -94,17 +139,34 @@ public:
     {
         adapter_->GetOuterUnknown()->AddRef();
     }
-    ~TopologyMiniport() { adapter_->GetOuterUnknown()->Release(); }
+    ~TopologyMiniport()
+    {
+        adapter_->UnregisterJackEvents(endpoint_);
+        portEvents_ = nullptr;
+        adapter_->GetOuterUnknown()->Release();
+    }
     VolumeState& Volume() { return adapter_->Device(endpoint_).Volume(); }
+    Adapter& Owner() { return *adapter_; }
+    Endpoint Kind() const { return endpoint_; }
+    void AddEvent(PKSEVENT_ENTRY entry)
+    {
+        if (portEvents_ && entry) portEvents_->AddEventToEventList(entry);
+    }
 
 private:
     Adapter* adapter_;
     const Endpoint endpoint_;
+    PPORTEVENTS portEvents_ = nullptr;
 };
+
+TopologyMiniport* MiniportOf(PUNKNOWN target)
+{
+    return static_cast<TopologyMiniport*>(PMINIPORTTOPOLOGY(target));
+}
 
 VolumeState& VolumeOf(PPCPROPERTY_REQUEST request)
 {
-    return static_cast<TopologyMiniport*>(PMINIPORTTOPOLOGY(request->MajorTarget))->Volume();
+    return MiniportOf(request->MajorTarget)->Volume();
 }
 
 // ---------------------------------------------------------------------------------------
@@ -203,13 +265,18 @@ NTSTATUS CpuHandler(PPCPROPERTY_REQUEST request)
     return STATUS_SUCCESS;
 }
 
-// Built into the phone and always there.
-NTSTATUS AnswerJack(PPCPROPERTY_REQUEST request, ULONG pin, DWORD channels, EPcxGeoLocation location)
+// ---------------------------------------------------------------------------------------
+// Jack description & presence detection events
+// ---------------------------------------------------------------------------------------
+NTSTATUS JackHandler(PPCPROPERTY_REQUEST request)
 {
     if (request->Verb & KSPROPERTY_TYPE_BASICSUPPORT) return AnswerAccessFlags(request, kGet);
     if (!(request->Verb & KSPROPERTY_TYPE_GET)) return STATUS_INVALID_DEVICE_REQUEST;
     if (request->InstanceSize < sizeof(ULONG) || !request->Instance) return STATUS_INVALID_PARAMETER;
-    if (*static_cast<const ULONG*>(request->Instance) != pin) return STATUS_INVALID_PARAMETER;
+    TopologyMiniport* miniport = MiniportOf(request->MajorTarget);
+    const Endpoint endpoint = miniport->Kind();
+    if (*static_cast<const ULONG*>(request->Instance) != JackPinOf(endpoint)) return STATUS_INVALID_PARAMETER;
+
     struct Answer {
         KSMULTIPLE_ITEM Header;
         KSJACK_DESCRIPTION Jack;
@@ -219,25 +286,68 @@ NTSTATUS AnswerJack(PPCPROPERTY_REQUEST request, ULONG pin, DWORD channels, EPcx
         return STATUS_BUFFER_OVERFLOW;
     }
     if (request->ValueSize < sizeof(Answer)) return STATUS_BUFFER_TOO_SMALL;
+
     auto* answer = static_cast<Answer*>(request->Value);
     answer->Header.Size = sizeof(Answer);
     answer->Header.Count = 1;
-    answer->Jack.ChannelMapping = channels;
+    answer->Jack.ChannelMapping = IsCaptureEndpoint(endpoint) ? 0 : KSAUDIO_SPEAKER_STEREO;
     answer->Jack.Color = 0;
-    answer->Jack.ConnectionType = eConnTypeAtapiInternal;
-    answer->Jack.GeoLocation = location;
-    answer->Jack.GenLocation = eGenLocPrimaryBox;
-    answer->Jack.PortConnection = ePortConnIntegratedDevice;
-    answer->Jack.IsConnected = TRUE;
+    if (IsDynamicJackEndpoint(endpoint)) {
+        answer->Jack.ConnectionType = eConnTypeOtherDigital;
+        answer->Jack.GeoLocation = eGeoLocBottom;
+        answer->Jack.GenLocation = eGenLocPrimaryBox;
+        answer->Jack.PortConnection = ePortConnJack;
+        answer->Jack.IsConnected = miniport->Owner().IsJackConnected(endpoint) ? TRUE : FALSE;
+    } else {
+        answer->Jack.ConnectionType = eConnTypeAtapiInternal;
+        answer->Jack.GeoLocation = endpoint == Endpoint::Speaker ? eGeoLocFront : eGeoLocBottom;
+        answer->Jack.GenLocation = eGenLocPrimaryBox;
+        answer->Jack.PortConnection = ePortConnIntegratedDevice;
+        answer->Jack.IsConnected = TRUE;
+    }
     request->ValueSize = sizeof(Answer);
     return STATUS_SUCCESS;
 }
-NTSTATUS JackHandler(PPCPROPERTY_REQUEST request)
+
+NTSTATUS JackDescription2Handler(PPCPROPERTY_REQUEST request)
 {
-    return AnswerJack(request, kTopologyPinSpeaker, KSAUDIO_SPEAKER_STEREO, eGeoLocFront);
+    if (request->Verb & KSPROPERTY_TYPE_BASICSUPPORT) return AnswerAccessFlags(request, kGet);
+    if (!(request->Verb & KSPROPERTY_TYPE_GET)) return STATUS_INVALID_DEVICE_REQUEST;
+    if (request->InstanceSize < sizeof(ULONG) || !request->Instance) return STATUS_INVALID_PARAMETER;
+    TopologyMiniport* miniport = MiniportOf(request->MajorTarget);
+    const Endpoint endpoint = miniport->Kind();
+    if (*static_cast<const ULONG*>(request->Instance) != JackPinOf(endpoint)) return STATUS_INVALID_PARAMETER;
+
+    struct Answer {
+        KSMULTIPLE_ITEM Header;
+        KSJACK_DESCRIPTION2 Jack2;
+    };
+    if (request->ValueSize == 0) {
+        request->ValueSize = sizeof(Answer);
+        return STATUS_BUFFER_OVERFLOW;
+    }
+    if (request->ValueSize < sizeof(Answer)) return STATUS_BUFFER_TOO_SMALL;
+
+    auto* answer = static_cast<Answer*>(request->Value);
+    answer->Header.Size = sizeof(Answer);
+    answer->Header.Count = 1;
+    answer->Jack2.DeviceStateInfo = 0;
+    answer->Jack2.JackCapabilities = IsDynamicJackEndpoint(endpoint) ? JACKDESC2_PRESENCE_DETECT_CAPABILITY : 0;
+    request->ValueSize = sizeof(Answer);
+    return STATUS_SUCCESS;
 }
-// Microphone jacks report no channel mapping.
-NTSTATUS MicJackHandler(PPCPROPERTY_REQUEST request) { return AnswerJack(request, kMicTopologyPinMicrophone, 0, eGeoLocBottom); }
+
+NTSTATUS JackEventHandler(PPCEVENT_REQUEST request)
+{
+    if (!request || !request->MajorTarget) return STATUS_INVALID_PARAMETER;
+    if (request->Verb == PCEVENT_VERB_ADD) {
+        if (!request->EventEntry) return STATUS_INVALID_PARAMETER;
+        MiniportOf(request->MajorTarget)->AddEvent(request->EventEntry);
+        return STATUS_SUCCESS;
+    }
+    if (request->Verb == PCEVENT_VERB_SUPPORT) return STATUS_SUCCESS;
+    return STATUS_INVALID_DEVICE_REQUEST;
+}
 
 // ---------------------------------------------------------------------------------------
 // Miniport
@@ -255,11 +365,29 @@ STDMETHODIMP_(NTSTATUS) TopologyMiniport::NonDelegatingQueryInterface(REFIID iid
     return STATUS_SUCCESS;
 }
 
-STDMETHODIMP_(NTSTATUS) TopologyMiniport::Init(PUNKNOWN, PRESOURCELIST, PPORTTOPOLOGY) { return STATUS_SUCCESS; }
+STDMETHODIMP_(NTSTATUS) TopologyMiniport::Init(PUNKNOWN, PRESOURCELIST, PPORTTOPOLOGY Port)
+{
+    if (Port && IsDynamicJackEndpoint(endpoint_)) {
+        PPORTEVENTS events = nullptr;
+        if (NT_SUCCESS(Port->QueryInterface(IID_IPortEvents, reinterpret_cast<PVOID*>(&events))) && events) {
+            // Do not keep a circular COM reference on the owning Port object: Port outlives
+            // this miniport, and ~TopologyMiniport() unregisters under jackLock_ before Port frees.
+            portEvents_ = events;
+            adapter_->RegisterJackEvents(endpoint_, portEvents_);
+            events->Release();
+        }
+    }
+    return STATUS_SUCCESS;
+}
 
 STDMETHODIMP_(NTSTATUS) TopologyMiniport::GetDescription(PPCFILTER_DESCRIPTOR* Description)
 {
-    *Description = endpoint_ == Endpoint::Mic ? &g_MicFilter : &g_Filter;
+    switch (endpoint_) {
+    case Endpoint::Mic:        *Description = &g_MicFilter; break;
+    case Endpoint::Headphones: *Description = &g_HeadphonesFilter; break;
+    case Endpoint::HeadsetMic: *Description = &g_HeadsetMicFilter; break;
+    default:                   *Description = &g_Filter; break;
+    }
     return STATUS_SUCCESS;
 }
 

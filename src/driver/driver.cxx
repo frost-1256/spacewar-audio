@@ -17,7 +17,7 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
 
 namespace {
 
-constexpr ULONG kMaxSubdevices = 4;
+constexpr ULONG kMaxSubdevices = 8;
 constexpr UINT32 kRetryMs = 100;
 constexpr UINT32 kPreviousDeviceMs = 2000;
 constexpr UINT32 kUnloadRetryMs = 1000;
@@ -211,6 +211,63 @@ void WriteMicStatus(const CaptureDevice& device, EngineEvent event, HwStatus sta
     WriteValues(L"MicStatus", values, ARRAYSIZE(values));
 }
 
+// Opt-in registry gate for USB-C analog headset hardware (default 0 until live Stage 0 verifies L17 + Bolero RX).
+bool ReadHeadsetEnable()
+{
+    bool enabled = false;
+    if (const HANDLE key = OpenParameters()) {
+        enabled = ReadDword(key, L"HeadsetEnable", 0) != 0;
+        ZwClose(key);
+    }
+    return enabled;
+}
+
+AudioConfig ReadHeadphonesConfig()
+{
+    if (Adapter* adapter = g_Adapter) adapter->Core().SetHeadsetEnabled(ReadHeadsetEnable());
+    return {0, false, false};
+}
+
+CaptureConfig ReadHeadsetMicConfig()
+{
+    if (Adapter* adapter = g_Adapter) adapter->Core().SetHeadsetEnabled(ReadHeadsetEnable());
+    CaptureConfig config = ReadMicConfig();
+    config.Input[0] = config.Input[1] = kMicInputDefault;
+    return config;
+}
+
+void WriteHeadphonesStatus(const HeadphonesDevice& device, EngineEvent event, HwStatus status)
+{
+    const EngineStats& stats = device.Engine().Stats();
+    const HeadsetDiag& diag = device.Diag();
+    EpiLog("headphones %s, status %d, step %u, code 0x%08X, periods %u, underruns %u, kept buffers %d",
+           event == EngineEvent::Started ? "started" : event == EngineEvent::Stopped ? "stopped" : "FAULT",
+           static_cast<INT32>(status), static_cast<UINT32>(diag.Step), static_cast<UINT32>(diag.Code),
+           stats.Periods, stats.Underruns, diag.KeptBuffers);
+    const StatusValue values[] = {
+        {L"Event", static_cast<UINT32>(event)},
+        {L"Starts", stats.Starts},
+        {L"Faults", stats.Faults},
+        {L"LastFault", static_cast<UINT32>(stats.LastFault)},
+        {L"Step", static_cast<UINT32>(diag.Step)},
+        {L"Code", static_cast<UINT32>(diag.Code)},
+        {L"Periods", stats.Periods},
+        {L"DroppedPeriods", stats.DroppedPeriods},
+        {L"Underruns", stats.Underruns},
+        {L"FsaDeviceId", diag.FsaDeviceId},
+        {L"FsaMode", diag.FsaModeApplied},
+        {L"CodecId", diag.CodecId},
+        {L"Variant", diag.Variant},
+        {L"TxSwrDevice", diag.TxSwrDevice},
+        {L"RxSwrDevice", diag.RxSwrDevice},
+        {L"VotesLeft", diag.VotesLeft},
+        {L"KeptBuffers", static_cast<UINT32>(diag.KeptBuffers)},
+    };
+    WriteValues(L"HeadsetStatus", values, ARRAYSIZE(values));
+}
+
+void WriteHeadsetMicStatus(const HeadsetMicDevice&, EngineEvent, HwStatus) {}
+
 // TRUE when GLINK has let go of an earlier device.
 bool ReleaseOrphan()
 {
@@ -263,7 +320,9 @@ NTSTATUS Adapter::Create(PDEVICE_OBJECT owner, Adapter** out)
         adapter->Release();
         return STATUS_INSUFFICIENT_RESOURCES;
     }
-    adapter->core_->Init({ReadConfig, WriteStatus}, {ReadMicConfig, WriteMicStatus});
+    adapter->core_->Init({ReadConfig, WriteStatus}, {ReadMicConfig, WriteMicStatus},
+                         {ReadHeadphonesConfig, WriteHeadphonesStatus}, {ReadHeadsetMicConfig, WriteHeadsetMicStatus});
+    adapter->core_->SetHeadsetEnabled(ReadHeadsetEnable());
     // Two devices would fight over the same pins.
     if (InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(&g_Adapter), adapter, nullptr)) {
         adapter->Release();
@@ -275,6 +334,7 @@ NTSTATUS Adapter::Create(PDEVICE_OBJECT owner, Adapter** out)
 
 Adapter::~Adapter()
 {
+    for (ULONG i = 0; i < kEndpointCount; ++i) UnregisterJackEvents(static_cast<Endpoint>(i));
     if (core_) {
         core_->CloseStreams();              // done already: every stream holds a reference to this object
         // GLINK may still call into a channel that it has not closed. The device then
@@ -284,6 +344,64 @@ Adapter::~Adapter()
     }
     (void)InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(&g_Adapter), nullptr, this);
 }
+
+bool Adapter::IsJackConnected(Endpoint endpoint) const
+{
+    if (!core_) return false;
+    switch (endpoint) {
+    case Endpoint::Headphones: return core_->IsHeadphonesConnected();
+    case Endpoint::HeadsetMic: return core_->IsHeadsetMicConnected();
+    default: return true;
+    }
+}
+
+void Adapter::RegisterJackEvents(Endpoint endpoint, PPORTEVENTS portEvents)
+{
+    const ULONG index = static_cast<ULONG>(endpoint);
+    if (index >= kEndpointCount || !portEvents) return;
+    KIRQL irql;
+    KeAcquireSpinLock(&jackLock_, &irql);
+    jackEvents_[index] = portEvents;
+    KeReleaseSpinLock(&jackLock_, irql);
+}
+
+void Adapter::UnregisterJackEvents(Endpoint endpoint)
+{
+    const ULONG index = static_cast<ULONG>(endpoint);
+    if (index >= kEndpointCount) return;
+    KIRQL irql;
+    KeAcquireSpinLock(&jackLock_, &irql);
+    jackEvents_[index] = nullptr;
+    KeReleaseSpinLock(&jackLock_, irql);
+}
+
+void Adapter::SetJackConnected(Endpoint endpoint, bool connected)
+{
+    if (!core_ || !IsDynamicJackEndpoint(endpoint)) return;
+    const bool changed = endpoint == Endpoint::Headphones
+        ? core_->SetHeadphonesConnected(connected)
+        : core_->SetHeadsetMicConnected(connected);
+    if (!changed) return;
+
+    const ULONG index = static_cast<ULONG>(endpoint);
+    KIRQL irql;
+    KeAcquireSpinLock(&jackLock_, &irql);
+    // IPortEvents::GenerateEventList is documented callable at IRQL <= DISPATCH_LEVEL.
+    // Calling under jackLock_ guarantees the non-owning pointer cannot be unregistered mid-call.
+    if (PPORTEVENTS events = jackEvents_[index]) {
+        events->GenerateEventList(const_cast<GUID*>(&KSEVENTSETID_PinCapsChange),
+                                  KSEVENT_PINCAPS_JACKINFOCHANGE,
+                                  TRUE,
+                                  JackPinOf(endpoint),
+                                  FALSE,
+                                  ULONG(-1));
+    }
+    KeReleaseSpinLock(&jackLock_, irql);
+}
+
+#ifdef EPI_AUDIO_HOST_GLUE
+Adapter* EpiAudioCurrentAdapter() { return g_Adapter; }
+#endif
 
 STDMETHODIMP_(NTSTATUS) Adapter::NonDelegatingQueryInterface(REFIID iid, PVOID* object)
 {
@@ -366,6 +484,10 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
     PPORT wave = nullptr;
     PPORT topologyMic = nullptr;
     PPORT waveMic = nullptr;
+    PPORT topologyHeadphones = nullptr;
+    PPORT waveHeadphones = nullptr;
+    PPORT topologyHeadsetMic = nullptr;
+    PPORT waveHeadsetMic = nullptr;
     const auto install = [&](PCWSTR name, REFGUID port, Endpoint endpoint, NTSTATUS (*create)(Adapter*, Endpoint, PUNKNOWN*), PPORT* out) {
         if (NT_SUCCESS(status)) status = InstallSubdevice(DeviceObject, Irp, ResourceList, adapter, name, port, endpoint, create, out);
     };
@@ -373,10 +495,18 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
     install(L"Wave", CLSID_PortWaveRT, Endpoint::Speaker, CreateWaveMiniport, &wave);
     install(L"TopologyMic", CLSID_PortTopology, Endpoint::Mic, CreateTopologyMiniport, &topologyMic);
     install(L"WaveMic", CLSID_PortWaveRT, Endpoint::Mic, CreateWaveMiniport, &waveMic);
+    install(L"TopologyHeadphones", CLSID_PortTopology, Endpoint::Headphones, CreateTopologyMiniport, &topologyHeadphones);
+    install(L"WaveHeadphones", CLSID_PortWaveRT, Endpoint::Headphones, CreateWaveMiniport, &waveHeadphones);
+    install(L"TopologyHeadsetMic", CLSID_PortTopology, Endpoint::HeadsetMic, CreateTopologyMiniport, &topologyHeadsetMic);
+    install(L"WaveHeadsetMic", CLSID_PortWaveRT, Endpoint::HeadsetMic, CreateWaveMiniport, &waveHeadsetMic);
     if (NT_SUCCESS(status)) status = PcRegisterPhysicalConnection(DeviceObject, wave, kWavePinBridge, topology, kTopologyPinBridge);
     if (NT_SUCCESS(status))
         status = PcRegisterPhysicalConnection(DeviceObject, topologyMic, kMicTopologyPinBridge, waveMic, kMicWavePinBridge);
-    const PPORT ports[] = {topology, wave, topologyMic, waveMic};
+    if (NT_SUCCESS(status))
+        status = PcRegisterPhysicalConnection(DeviceObject, waveHeadphones, kWavePinBridge, topologyHeadphones, kTopologyPinBridge);
+    if (NT_SUCCESS(status))
+        status = PcRegisterPhysicalConnection(DeviceObject, topologyHeadsetMic, kMicTopologyPinBridge, waveHeadsetMic, kMicWavePinBridge);
+    const PPORT ports[] = {topology, wave, topologyMic, waveMic, topologyHeadphones, waveHeadphones, topologyHeadsetMic, waveHeadsetMic};
     for (PPORT port : ports)
         if (port) port->Release();
     if (!NT_SUCCESS(status) && power) (void)PcUnregisterAdapterPowerManagement(DeviceObject);

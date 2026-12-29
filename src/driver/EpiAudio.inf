@@ -10,7 +10,7 @@ Signature   = "$Windows NT$"
 Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/28/2026,1.1.0.2
+DriverVer   = 12/29/2026,1.2.0.0
 CatalogFile = epiaudio.cat
 PnpLockdown = 1
 
@@ -59,6 +59,16 @@ AddInterface = %KSCATEGORY_CAPTURE%,  "WaveMic",     EpiAudio.WaveMic
 AddInterface = %KSCATEGORY_REALTIME%, "WaveMic",     EpiAudio.WaveMic
 AddInterface = %KSCATEGORY_AUDIO%,    "TopologyMic", EpiAudio.TopologyMic
 AddInterface = %KSCATEGORY_TOPOLOGY%, "TopologyMic", EpiAudio.TopologyMic
+AddInterface = %KSCATEGORY_AUDIO%,    "WaveHeadphones",     EpiAudio.WaveHeadphones
+AddInterface = %KSCATEGORY_RENDER%,   "WaveHeadphones",     EpiAudio.WaveHeadphones
+AddInterface = %KSCATEGORY_REALTIME%, "WaveHeadphones",     EpiAudio.WaveHeadphones
+AddInterface = %KSCATEGORY_AUDIO%,    "TopologyHeadphones", EpiAudio.TopologyHeadphones
+AddInterface = %KSCATEGORY_TOPOLOGY%, "TopologyHeadphones", EpiAudio.TopologyHeadphones
+AddInterface = %KSCATEGORY_AUDIO%,    "WaveHeadsetMic",     EpiAudio.WaveHeadsetMic
+AddInterface = %KSCATEGORY_CAPTURE%,  "WaveHeadsetMic",     EpiAudio.WaveHeadsetMic
+AddInterface = %KSCATEGORY_REALTIME%, "WaveHeadsetMic",     EpiAudio.WaveHeadsetMic
+AddInterface = %KSCATEGORY_AUDIO%,    "TopologyHeadsetMic", EpiAudio.TopologyHeadsetMic
+AddInterface = %KSCATEGORY_TOPOLOGY%, "TopologyHeadsetMic", EpiAudio.TopologyHeadsetMic
 
 [EpiAudio.Wave]
 AddReg = EpiAudio.Wave.AddReg
@@ -83,6 +93,30 @@ AddReg = EpiAudio.TopologyMic.AddReg
 [EpiAudio.TopologyMic.AddReg]
 HKR,,CLSID,,%Proxy.CLSID%
 HKR,,FriendlyName,,%TopologyMicName%
+
+[EpiAudio.WaveHeadphones]
+AddReg = EpiAudio.WaveHeadphones.AddReg
+[EpiAudio.WaveHeadphones.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%WaveHeadphonesName%
+
+[EpiAudio.TopologyHeadphones]
+AddReg = EpiAudio.TopologyHeadphones.AddReg
+[EpiAudio.TopologyHeadphones.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%TopologyHeadphonesName%
+
+[EpiAudio.WaveHeadsetMic]
+AddReg = EpiAudio.WaveHeadsetMic.AddReg
+[EpiAudio.WaveHeadsetMic.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%WaveHeadsetMicName%
+
+[EpiAudio.TopologyHeadsetMic]
+AddReg = EpiAudio.TopologyHeadsetMic.AddReg
+[EpiAudio.TopologyHeadsetMic.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%TopologyHeadsetMicName%
 
 [EpiAudio_Device.NT.Services]
 AddService = EpiAudio, 0x00000002, EpiAudio.Service
@@ -112,6 +146,7 @@ HKR,Parameters,MicAnalogGain,0x00010001,18
 HKR,Parameters,MicBoostDb,0x00010001,6
 HKR,Parameters,MicInputLeft,0x00010003,5
 HKR,Parameters,MicInputRight,0x00010003,5
+HKR,Parameters,HeadsetEnable,0x00010003,0
 
 [Strings]
 ProviderName = "spacewar-woa"
@@ -119,8 +154,12 @@ DiskName     = "Nothing Phone (1) Audio Install Disk"
 DeviceDesc   = "Nothing Phone (1) Audio"
 WaveName        = "TFA9873 Audio"
 TopologyName    = "TFA9873 Audio Topology"
-WaveMicName     = "WCD9385 Audio"
-TopologyMicName = "WCD9385 Audio Topology"
+WaveMicName            = "WCD9385 Audio"
+TopologyMicName        = "WCD9385 Audio Topology"
+WaveHeadphonesName     = "WCD9385 USB-C Headphones"
+TopologyHeadphonesName = "WCD9385 USB-C Headphones Topology"
+WaveHeadsetMicName     = "WCD9385 USB-C Headset Mic"
+TopologyHeadsetMicName = "WCD9385 USB-C Headset Mic Topology"
 ServiceName  = "Nothing Phone (1) Audio (WaveRT)"
 Proxy.CLSID          = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
 KSCATEGORY_AUDIO     = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"

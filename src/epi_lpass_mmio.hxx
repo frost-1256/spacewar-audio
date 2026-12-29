@@ -19,12 +19,15 @@ namespace epi {
 namespace audio {
 
 constexpr uint32_t kLpassVaBase = 0x03370000;       // VA macro: version, frame-sync generator
+constexpr uint32_t kLpassRxBase = 0x03200000;       // Bolero RX macro (headphones)
 constexpr uint32_t kLpassTxBase = 0x03220000;       // Bolero TX macro
 constexpr uint32_t kLpassSwrTxBase = 0x03230000;    // SoundWire TX master
-constexpr uint32_t kLpassSwrRxBase = 0x03210000;    // SoundWire RX master, for the headset later
+constexpr uint32_t kLpassSwrRxBase = 0x03210000;    // SoundWire RX master (headphones)
 constexpr uint32_t kLpassPinBase = 0x033C0000;      // LPI TLMM, 0x1000 per pin
 constexpr uint32_t kLpassSlew = 0x0355A000;         // slew rate of all LPI pins
+constexpr uint32_t kLpassSwrRxGate = 0x032A90A0;    // hardware clock gating of the RX master
 constexpr uint32_t kLpassSwrTxGate = 0x032A90A8;    // hardware clock gating of the TX master
+constexpr uint32_t kLpassRxMclkMux = 0x033240D8;    // qcom,rx_mclk_mode_muxsel (read-only Stage 0)
 
 enum class LpassStatus : int32_t {
     Ok = 0,
@@ -119,6 +122,8 @@ typedef bool (*LpassGate)(void* context);
 enum class LpassAccess {
     ReadOnly,       // VA macro, TX macro, LPI pins and slew; writes are refused by the mapping too
     Full,           // the same for writing, plus the TX SoundWire master and its clock gate
+    RxReadOnly,     // VA, TX, LPI, slew, SWR TX, gate page, RX macro and SWR RX (all read-only)
+    FullWithRx,     // Full plus RX macro (0x03200000) and RX SoundWire master (0x03210000) read/write
 };
 
 // The WDK policy. Open() after the votes and clocks, Close() before they are released.
@@ -135,11 +140,12 @@ public:
         Close();
         ok_ = true;
         access_ = access;
+        const bool writable = access == LpassAccess::Full || access == LpassAccess::FullWithRx;
         for (uint32_t i = 0; i < Blocks(); ++i) {
             PHYSICAL_ADDRESS address;
             address.QuadPart = kBlocks[i].Base;
             base_[i] = static_cast<uint8_t*>(MmMapIoSpaceEx(address, kBlocks[i].Size,
-                (access == LpassAccess::Full ? PAGE_READWRITE : PAGE_READONLY) | PAGE_NOCACHE));
+                (writable ? PAGE_READWRITE : PAGE_READONLY) | PAGE_NOCACHE));
             if (!base_[i]) {
                 Close();
                 return STATUS_INSUFFICIENT_RESOURCES;
@@ -166,19 +172,28 @@ public:
     {
         volatile ULONG* reg = Reg(address);
         if (!reg) return;
-        if (access_ != LpassAccess::Full) ok_ = false;
+        if (access_ != LpassAccess::Full && access_ != LpassAccess::FullWithRx) ok_ = false;
         else WRITE_REGISTER_ULONG(reg, value);
     }
 
 private:
     struct Block { uint32_t Base; uint32_t Size; };
     static constexpr uint32_t kReadOnlyBlocks = 4;
-    static constexpr uint32_t kBlockCount = 6;
+    static constexpr uint32_t kTxFullBlocks = 6;
+    static constexpr uint32_t kBlockCount = 8;
     static constexpr Block kBlocks[kBlockCount] = {
         {kLpassVaBase, 0x1000}, {kLpassTxBase, 0x1000}, {kLpassPinBase, 0xF000}, {kLpassSlew, 0x1000},
         {kLpassSwrTxBase, 0x2000}, {kLpassSwrTxGate & ~0xFFFu, 0x1000},
+        {kLpassRxBase, 0x1000}, {kLpassSwrRxBase, 0x2000},
     };
-    uint32_t Blocks() const { return access_ == LpassAccess::Full ? kBlockCount : kReadOnlyBlocks; }
+    uint32_t Blocks() const
+    {
+        switch (access_) {
+        case LpassAccess::ReadOnly: return kReadOnlyBlocks;
+        case LpassAccess::Full: return kTxFullBlocks;
+        default: return kBlockCount;
+        }
+    }
 
     // Null, and Ok() false for good, when the access must not happen.
     volatile ULONG* Reg(uint32_t address)

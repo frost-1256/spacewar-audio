@@ -10,6 +10,7 @@
 #include "epi_apr_hub.hxx"
 #include "epi_audio_engine.hxx"
 #include "epi_capture_engine.hxx"
+#include "epi_headset_hw.hxx"
 #include "epi_mic_hw.hxx"
 #include "epi_speaker_hw.hxx"
 
@@ -138,15 +139,108 @@ private:
     MicHw hw_;
 };
 
+class HeadphonesDevice;
+struct HeadphonesDeviceHost {
+    AudioConfig (*ReadConfig)();
+    void (*Report)(const HeadphonesDevice& device, EngineEvent event, HwStatus status);
+};
+
+// USB-C analog headphones (Session 3, AFE 0xB030, gated by HeadsetEnable).
+class HeadphonesDevice final : public StreamDevice {
+public:
+    void Init(const HeadphonesDeviceHost& host, AprHub* hub);
+    using StreamDevice::OpenStream;
+    NTSTATUS OpenStream(UINT32 bitsPerSample) { return OpenStream(StreamFormat{kChannels, bitsPerSample}); }
+
+    AudioEngine& Engine() { return engine_; }
+    const AudioEngine& Engine() const { return engine_; }
+    const HeadsetDiag& Diag() const { return hw_.Diag(); }
+    void SetEnabled(bool enabled) { hw_.SetEnabled(enabled); }
+    bool Enabled() const { return hw_.Enabled(); }
+    void SetPolarity(FsaMode mode) { hw_.SetPolarity(mode); }
+
+    RingClient& Client() override { return engine_; }
+    bool SetFormat(const StreamFormat& format) override { return format.Channels == kChannels && engine_.SetFormat(format.Bits); }
+    RingPlan PlanBuffer(UINT32 bytes, UINT32 notifications) override { return PlanRing(bytes, notifications, engine_.BitsPerSample()); }
+    UINT32 LatencyFrames() override { return engine_.LatencyFrames(); }
+
+private:
+    UINT32 PumpOnce() override { return engine_.Pump(); }
+    bool PumpIdle() override { return engine_.Idle(); }
+    AudioConfig ReadConfig() override;
+    void Report(EngineEvent event, HwStatus status) override;
+
+    HeadphonesDeviceHost host_ = {};
+    AudioEngine engine_;
+    HeadphonesHw hw_;
+};
+
+class HeadsetMicDevice;
+struct HeadsetMicDeviceHost {
+    CaptureConfig (*ReadConfig)();
+    void (*Report)(const HeadsetMicDevice& device, EngineEvent event, HwStatus status);
+};
+
+// USB-C analog headset microphone (AMIC2, gated by HeadsetEnable).
+class HeadsetMicDevice final : public StreamDevice {
+public:
+    void Init(const HeadsetMicDeviceHost& host, AprHub* hub);
+
+    CaptureEngine& Engine() { return engine_; }
+    const CaptureEngine& Engine() const { return engine_; }
+    void SetEnabled(bool enabled) { hw_.SetEnabled(enabled); }
+    bool Enabled() const { return hw_.Enabled(); }
+
+    RingClient& Client() override { return engine_; }
+    bool SetFormat(const StreamFormat& format) override { return format.Bits == 16 && engine_.SetFormat(format.Channels); }
+    RingPlan PlanBuffer(UINT32 bytes, UINT32 notifications) override
+    {
+        return PlanCaptureRing(bytes, notifications, engine_.Format().Channels);
+    }
+    UINT32 LatencyFrames() override { return engine_.LatencyFrames(); }
+
+private:
+    UINT32 PumpOnce() override { return engine_.Pump(); }
+    bool PumpIdle() override { return engine_.Idle(); }
+    CaptureConfig ReadCaptureConfig() override;
+    void Report(EngineEvent event, HwStatus status) override;
+
+    HeadsetMicDeviceHost host_ = {};
+    CaptureEngine engine_;
+    HeadsetMicHw hw_;
+};
+
 // Everything the driver owns for one device node.
 class AudioCore final {
 public:
-    void Init(const AudioDeviceHost& speaker, const CaptureDeviceHost& mic);
+    void Init(const AudioDeviceHost& speaker, const CaptureDeviceHost& mic,
+              const HeadphonesDeviceHost& headphones = {}, const HeadsetMicDeviceHost& headsetMic = {});
     AudioDevice& Speaker() { return speaker_; }
     CaptureDevice& Mic() { return mic_; }
+    HeadphonesDevice& Headphones() { return headphones_; }
+    HeadsetMicDevice& HeadsetMic() { return headsetMic_; }
     AprHub& Hub() { return hub_; }
 
-    // Off: returns after both devices are down. They stop at the same time.
+    void SetHeadsetEnabled(bool enabled);
+    bool IsHeadsetEnabled() const { return headphones_.Enabled(); }
+    bool IsHeadphonesConnected() const
+    {
+        return InterlockedCompareExchange(const_cast<volatile LONG*>(&headphonesConnected_), 0, 0) != 0;
+    }
+    bool IsHeadsetMicConnected() const
+    {
+        return InterlockedCompareExchange(const_cast<volatile LONG*>(&headsetMicConnected_), 0, 0) != 0;
+    }
+    bool SetHeadphonesConnected(bool connected)
+    {
+        return InterlockedExchange(&headphonesConnected_, connected ? 1 : 0) != (connected ? 1 : 0);
+    }
+    bool SetHeadsetMicConnected(bool connected)
+    {
+        return InterlockedExchange(&headsetMicConnected_, connected ? 1 : 0) != (connected ? 1 : 0);
+    }
+
+    // Off: returns after all devices are down. They stop at the same time.
     void SetPower(bool on);
     void CloseStreams();
     // STATUS_DEVICE_BUSY: GLINK still holds pointers into this object, so it must not be
@@ -157,6 +251,10 @@ private:
     AprHub hub_;
     AudioDevice speaker_;
     CaptureDevice mic_;
+    HeadphonesDevice headphones_;
+    HeadsetMicDevice headsetMic_;
+    volatile LONG headphonesConnected_ = 0;     // initially disconnected (FALSE)
+    volatile LONG headsetMicConnected_ = 0;     // initially disconnected (FALSE)
 };
 
 } // namespace audio

@@ -5,7 +5,10 @@ setlocal
 if not defined EWDK set "EWDK=H:"
 set "KIT=%EWDK%\Program Files\Windows Kits\10"
 set "VER=10.0.28000.0"
-set "CERT=270E894625FF92924385BB9C7774E455D464F890"
+if not defined CERT (
+  echo Set CERT to the test-signing certificate SHA-1 thumbprint.
+  exit /b 1
+)
 set "VC="
 for /d %%D in ("%EWDK%\Program Files\Microsoft Visual Studio\18\BuildTools\VC\Tools\MSVC\*") do set "VC=%%D"
 if not defined VC (

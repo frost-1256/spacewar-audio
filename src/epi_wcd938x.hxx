@@ -12,6 +12,7 @@
 // Everything written here lives in the codec, so pulling its reset line (WcdResetPin)
 // undoes it whatever state it is in. The Disable functions are the orderly way.
 #pragma once
+#include "epi_fsa4480.hxx"
 #include "epi_swr.hxx"
 
 namespace epi {
@@ -31,11 +32,47 @@ static_assert(kWcdResetCtl == 0x3C0, "codec reset pin setup");
 constexpr uint32_t kWcdMaxGain = 20;                // 1.5 dB per step
 constexpr uint32_t kWcdDefaultGain = 6;             // 9 dB, the stock handset-mic path
 constexpr uint32_t kWcdMicBiasCode = (2750 - 1000) / 50;
+constexpr uint32_t kWcdHsMicBiasCode = (2700 - 1000) / 50;  // 0x22 = 2.70 V (spacewar.dts:23161)
+
+// Headphone HPHL/HPHR analog stage constants.
+// PREREQUISITE: PM7325 L17 (cdc-vdd-buck, 1.8 V, SID 1 SPMI page 0xD100) MUST be enabled
+// before enabling HPHL/HPHR (measured OFF under Windows; L18 alone only powers mics/digital).
+constexpr uint32_t kWcdHphMaxGain = 20;             // 20 = 0 dB, 1.5 dB steps
+constexpr uint32_t kWcdHphDefaultGain = 16;         // -6 dB stock default
+constexpr uint32_t kWcdHphRampMs = 20;              // pop-suppression CNP ramp settling time
+constexpr uint32_t kWcdMbhcSettleMs = 50;           // MBHC bias + electrical detect settling
+constexpr uint8_t  kWcdMbhcMicMinCode = 0x10;       // ~0.5 V lower bound (below = shorted to GND)
+constexpr uint8_t  kWcdMbhcMicMaxCode = 0xE0;       // ~2.2 V upper bound (valid 4-pole mic load)
+
+// WCD9385 HPHL/HPHR, headset mic (AMIC2), and MBHC registers (all accessed over TX SWR bus).
+namespace wcdreg {
+constexpr uint16_t kAnaRxSupplies  = 0x3008;        // Class-H VPOS/VNEG internal buck supplies
+constexpr uint16_t kAnaHph         = 0x3009;        // [7] HPHL_EN, [6] HPHR_EN, [5] REF_EN
+constexpr uint16_t kMbhcMech       = 0x3014;
+constexpr uint16_t kMbhcElect      = 0x3015;        // electrical detection enable
+constexpr uint16_t kMbhcZdet       = 0x3016;        // impedance sensing
+constexpr uint16_t kMbhcResult1    = 0x3017;
+constexpr uint16_t kMbhcResult2    = 0x3018;
+constexpr uint16_t kMbhcResult3    = 0x3019;        // mic bias / button ADC readout
+constexpr uint16_t kMicBias2       = 0x3023;        // AMIC2 headset mic bias (2.70 V = 0x22)
+constexpr uint16_t kHphCnpWgCtl    = 0x30CC;        // pop-suppression ramp generator
+constexpr uint16_t kHphLEn         = 0x30D3;        // [7] RDAC/enable, [4:0] analog gain
+constexpr uint16_t kHphREn         = 0x30D6;        // [7] RDAC/enable, [4:0] analog gain
+} // namespace wcdreg
+
+enum class HeadsetJackType : uint32_t {
+    None = 0,
+    Headphones3Pole = 1,    // TRS headphones only (mic line shorted to GND on both polarities)
+    Headset4PoleCtia = 2,   // TRRS CTIA headset (FSA4480 0x05 = 0x00)
+    Headset4PoleOmtp = 3,   // TRRS OMTP / flipped-SBU headset (FSA4480 0x05 = 0x07)
+};
 
 // Which microphones. Values of the `mics` arguments; the bit numbers index kWcdMics.
+// Internal microphones (kMicAll) stay 1..3 so existing internal mic paths are unchanged.
 constexpr uint32_t kMicAmic1 = 1;
 constexpr uint32_t kMicAmic3 = 2;
 constexpr uint32_t kMicAmic5 = 4;
+constexpr uint32_t kMicAmic2 = 8;                   // USB-C headset mic: ADC2 (INP2), BIAS2 2.70 V
 constexpr uint32_t kMicAll = kMicAmic1 | kMicAmic3 | kMicAmic5;
 
 struct WcdMic {
@@ -248,6 +285,193 @@ public:
         return Run(steps, sizeof(steps) / sizeof(steps[0]));
     }
 
+    // -----------------------------------------------------------------------------------------
+    // Headphone output (HPHL/HPHR) — written over the TX SoundWire master.
+    // Prerequisite: PM7325 L17 (cdc-vdd-buck, 1.8 V, SID 1 page 0xD100) MUST be enabled!
+    // -----------------------------------------------------------------------------------------
+
+    // The 5 headphone-only init registers verified from stock wcd938x_dlkm.ko (wcd938x_init_reg).
+    LpassStatus InitHeadphones()
+    {
+        static constexpr Step steps[] = {
+            {0x3132, 0xF0, 0x00, 0},
+            {0x3140, 0x1F, 0x15, 0},
+            {0x3141, 0x1F, 0x15, 0},
+            {0x30DD, 0xC0, 0x80, 0},
+            {0x30E2, 0xC0, 0xC0, 0},
+        };
+        return Run(steps, sizeof(steps) / sizeof(steps[0]));
+    }
+
+    // Bring up HPHL/HPHR: HPH init -> Class-H RX supplies (0x3008) -> pop-suppression ramp
+    // (0x30CC) -> RDACs + analog gain (0x30D3/0x30D6, default 16) -> PA enable (0x3009) + 20 ms.
+    LpassStatus EnableHeadphones(uint32_t gain = kWcdHphDefaultGain)
+    {
+        if (gain > kWcdHphMaxGain) return LpassStatus::InvalidParameter;
+        LpassStatus st = InitHeadphones();
+        if (!LpassOk(st)) return st;
+        const uint8_t code = static_cast<uint8_t>(gain);
+        const Step steps[] = {
+            {wcdreg::kAnaRxSupplies, 0xFF, 0xCB, 0},                        // Class-H VPOS/VNEG buck supplies
+            {wcdreg::kHphCnpWgCtl,   0xFF, 0x5A, 0},                        // pop-suppression CNP ramp generator
+            {wcdreg::kHphLEn,        0x9F, static_cast<uint8_t>(0x80 | code), 0},  // HPHL RDAC + gain
+            {wcdreg::kHphREn,        0x9F, static_cast<uint8_t>(0x80 | code), 0},  // HPHR RDAC + gain
+            {wcdreg::kAnaHph,        0xE0, 0xE0, kWcdHphRampMs},            // HPHL_EN | HPHR_EN | REF_EN + 20 ms ramp
+        };
+        st = Run(steps, sizeof(steps) / sizeof(steps[0]));
+        if (LpassOk(st)) st = Verify(wcdreg::kHphLEn, 0x9F, 0x80 | code);
+        if (LpassOk(st)) st = Verify(wcdreg::kHphREn, 0x9F, 0x80 | code);
+        if (LpassOk(st)) st = Verify(wcdreg::kAnaHph, 0xE0, 0xE0);
+        if (LpassOk(st)) hphOn_ = true;
+        return st;
+    }
+
+    // Strict reverse-order teardown: PAs off + 20 ms -> RDACs off -> Class-H supplies off.
+    LpassStatus DisableHeadphones()
+    {
+        hphOn_ = false;
+        static constexpr Step steps[] = {
+            {wcdreg::kAnaHph,        0xE0, 0x00, kWcdHphRampMs},            // HPHL/HPHR PA + REF off + 20 ms ramp
+            {wcdreg::kHphLEn,        0x80, 0x00, 0},                        // HPHL RDAC off
+            {wcdreg::kHphREn,        0x80, 0x00, 0},                        // HPHR RDAC off
+            {wcdreg::kAnaRxSupplies, 0xFF, 0x00, 0},                        // Class-H RX supplies off
+        };
+        return Run(steps, sizeof(steps) / sizeof(steps[0]));
+    }
+
+    bool HeadphonesEnabled() const { return hphOn_; }
+
+    // -----------------------------------------------------------------------------------------
+    // USB-C Headset Microphone (AMIC2 -> ADC2 MUX=INP2, BIAS2 0x3023 = 0x22 -> 2.70 V)
+    // Routed on DP1 ch2 (SWRM_TX1_CH2 -> SWR_MIC1 -> DEC0 on 0xB039 or DEC1 on 0xB037).
+    // -----------------------------------------------------------------------------------------
+
+    LpassStatus EnableHeadsetMicBias()
+    {
+        LpassStatus st = Update(wcdreg::kMicBias2, 0x3F, static_cast<uint8_t>(kWcdHsMicBiasCode));
+        if (!LpassOk(st)) return st;
+        static constexpr Step steps[] = {
+            {0x3409, 0xF0, 0xF0, 0}, {0x3408, 0x10, 0x10, 0}, {0x3417, 0x01, 0x01, 0},
+            {0x306C, 0x01, 0x01, 0}, {0x306F, 0x01, 0x01, 0}, {0x3072, 0x01, 0x01, 0}, {0x3075, 0x01, 0x01, 0},
+            {wcdreg::kMicBias2, 0xC0, 0x40, 1},
+        };
+        st = Run(steps, sizeof(steps) / sizeof(steps[0]));
+        return LpassOk(st) ? Verify(wcdreg::kMicBias2, 0xFF, 0x40 | kWcdHsMicBiasCode) : st;
+    }
+
+    LpassStatus DisableHeadsetMicBias()
+    {
+        return Update(wcdreg::kMicBias2, 0xC0, 0x00);
+    }
+
+    LpassStatus EnableHeadsetMicConverter(uint32_t gain)
+    {
+        if (gain > kWcdMaxGain) return LpassStatus::InvalidParameter;
+        const uint8_t code = static_cast<uint8_t>(gain);
+        // 0x3127 bit 7 = 0 selects INP2 (AMIC2) instead of INP3 (AMIC3), bit 4 = 0 (NO_HDR12).
+        const Step steps[] = {
+            {0x300F, 0x1F, code, 0}, {0x3127, 0x90, 0x00, 0}, {0x3408, 0x08, 0x08, 0}, {0x3408, 0x10, 0x10, 0},
+            {0x3457, 0x02, 0x02, 0}, {0x3457, 0x01, 0x00, 0},
+            {0x300F, 0x20, 0x20, 0}, {0x3410, 0xF0, 0x50, 0}, {0x3409, 0x20, 0x20, 0}, {0x300F, 0x20, 0x00, 0},
+        };
+        LpassStatus st = Run(steps, sizeof(steps) / sizeof(steps[0]));
+        if (LpassOk(st)) st = Verify(0x300F, 0x1F, code);
+        if (LpassOk(st)) st = Verify(0x3127, 0x90, 0x00);
+        if (LpassOk(st)) st = Verify(0x3410, 0xF0, 0x50);
+        return st;
+    }
+
+    // Enables TX DP1 ch2 (SWRM_TX1_CH2 -> SWR_MIC1) for AMIC2 headset mic.
+    LpassStatus EnableHeadsetMicPort() { return EnablePorts(kMicAmic3); }
+
+    LpassStatus DisableHeadsetMicAnalog()
+    {
+        static constexpr Step steps[] = {
+            {0x3410, 0xF0, 0x00, 0}, {0x3409, 0x20, 0x00, 0}, {wcdreg::kMicBias2, 0xC0, 0x00, 0},
+        };
+        return Run(steps, sizeof(steps) / sizeof(steps[0]));
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MBHC (0x3014..0x3019) 3-pole vs 4-pole CTIA vs 4-pole OMTP classifier.
+    // Drives FSA4480 MIC/GND swap automatically when OMTP / flipped-SBU polarity is detected.
+    // -----------------------------------------------------------------------------------------
+    template <class Fsa>
+    LpassStatus ClassifyHeadset(Fsa& fsa, HeadsetJackType* outType, uint8_t* outResult3 = nullptr)
+    {
+        if (!outType) return LpassStatus::InvalidParameter;
+        *outType = HeadsetJackType::None;
+        if (outResult3) *outResult3 = 0;
+
+        // 1. Switch FSA4480 to CTIA / normal audio polarity first.
+        if (!FsaOk(fsa.SetMode(FsaMode::AudioCtia))) return LpassStatus::BusError;
+
+        // 2. Enable MIC BIAS2 (2.70 V) and MBHC electrical detection.
+        LpassStatus st = EnableHeadsetMicBias();
+        if (!LpassOk(st)) return st;
+        st = Update(wcdreg::kMbhcElect, 0x03, 0x03);
+        if (!LpassOk(st)) {
+            (void)DisableHeadsetMicBias();
+            return st;
+        }
+        delay_.SleepMs(kWcdMbhcSettleMs);
+
+        uint8_t r1 = 0, r2 = 0, r3 = 0;
+        st = ReadMbhcResults(&r1, &r2, &r3);
+        if (!LpassOk(st)) {
+            (void)Update(wcdreg::kMbhcElect, 0x03, 0x00);
+            (void)DisableHeadsetMicBias();
+            return st;
+        }
+        if (outResult3) *outResult3 = r3;
+
+        // Case 1: Valid mic bias voltage on CTIA polarity -> 4-pole CTIA headset.
+        if (IsMbhcMicValid(r3)) {
+            (void)Update(wcdreg::kMbhcElect, 0x03, 0x00);
+            *outType = HeadsetJackType::Headset4PoleCtia;
+            return LpassStatus::Ok;
+        }
+
+        // Case 2: Shorted to GND -> swap MIC/GND on FSA4480 (OMTP) and re-sample.
+        if (!FsaOk(fsa.SwapMicGnd())) {
+            (void)Update(wcdreg::kMbhcElect, 0x03, 0x00);
+            (void)DisableHeadsetMicBias();
+            return LpassStatus::BusError;
+        }
+        delay_.SleepMs(kWcdMbhcSettleMs);
+        st = ReadMbhcResults(&r1, &r2, &r3);
+        (void)Update(wcdreg::kMbhcElect, 0x03, 0x00);
+        if (!LpassOk(st)) {
+            (void)DisableHeadsetMicBias();
+            return st;
+        }
+        if (outResult3) *outResult3 = r3;
+
+        if (IsMbhcMicValid(r3)) {
+            *outType = HeadsetJackType::Headset4PoleOmtp;
+            return LpassStatus::Ok;
+        }
+
+        // Case 3: Shorted on both polarities -> 3-pole TRS headphones (no mic).
+        (void)DisableHeadsetMicBias();
+        if (!FsaOk(fsa.SetMode(FsaMode::AudioCtia))) return LpassStatus::BusError;
+        *outType = HeadsetJackType::Headphones3Pole;
+        return LpassStatus::Ok;
+    }
+
+    LpassStatus ReadMbhcResults(uint8_t* r1, uint8_t* r2, uint8_t* r3)
+    {
+        LpassStatus st = ReadByte(wcdreg::kMbhcResult1, r1);
+        if (LpassOk(st)) st = ReadByte(wcdreg::kMbhcResult2, r2);
+        if (LpassOk(st)) st = ReadByte(wcdreg::kMbhcResult3, r3);
+        return st;
+    }
+
+    static constexpr bool IsMbhcMicValid(uint8_t result3)
+    {
+        return result3 >= kWcdMbhcMicMinCode && result3 <= kWcdMbhcMicMaxCode;
+    }
+
 private:
     struct Step { uint16_t Reg; uint8_t Mask, Value, DelayMs; };
 
@@ -298,6 +522,7 @@ private:
     Delay& delay_;
     uint32_t device_ = 0;
     bool portsOn_ = false;
+    bool hphOn_ = false;
 };
 
 // The reset line on GPIO83 of the main TLMM. Mmio as for TlmmAudioPins: offsets from

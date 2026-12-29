@@ -48,6 +48,9 @@ struct AprHubStats {
 
 class AprHub {
 public:
+    // Session 1 = Speakers (0x1000), Session 2 = Mic (0xB037/0xB039), Session 3 = Headphones (0xB030).
+    static constexpr UINT32 kSessions = 3;
+
     void Init();
 
     // PASSIVE_LEVEL. `session` is the ASM session of the stream, 1..kSessions. Gives up soon
@@ -72,8 +75,6 @@ public:
     bool Command(const AprUser* user, void* packet, UINT32 size, bool* slow);
 
 private:
-    static constexpr UINT32 kSessions = 2;
-
     NTSTATUS Open();
     NTSTATUS Close();
     bool EnterGate(const volatile LONG* abort);

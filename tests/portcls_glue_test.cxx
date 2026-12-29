@@ -40,7 +40,7 @@ static int g_failStep = 0, g_step = 0;      // the n-th PortCls call fails
 
 static bool Fails() { return ++g_step == g_failStep; }
 
-struct FakePort final : IPort {
+struct FakePort final : IPort, IPortEvents {
     void* operator new(size_t n) noexcept { return TestAlloc(n); }
     void operator delete(void* p) { TestFree(p); }
     LONG Refs = 1;
@@ -50,8 +50,28 @@ struct FakePort final : IPort {
     PMINIPORTTOPOLOGY Topology = nullptr;
     PPCFILTER_DESCRIPTOR Filter = nullptr;
     PCWSTR Name = nullptr;
+    int AddedEvents = 0;
+    int GeneratedEvents = 0;
+    GUID LastEventSet = {};
+    ULONG LastEventId = 0;
+    BOOLEAN LastPinEvent = FALSE;
+    ULONG LastPinId = 0;
 
-    STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID, PVOID* p) override { *p = nullptr; return STATUS_INVALID_PARAMETER; }
+    STDMETHODIMP_(NTSTATUS) QueryInterface(REFIID iid, PVOID* p) override
+    {
+        if (IsEqualGUID(iid, IID_IUnknown) || IsEqualGUID(iid, IID_IPort)) {
+            *p = static_cast<IPort*>(this);
+            AddRef();
+            return STATUS_SUCCESS;
+        }
+        if (IsEqualGUID(iid, IID_IPortEvents)) {
+            *p = static_cast<IPortEvents*>(this);
+            AddRef();
+            return STATUS_SUCCESS;
+        }
+        *p = nullptr;
+        return STATUS_INVALID_PARAMETER;
+    }
     STDMETHODIMP_(ULONG) AddRef() override { return ++Refs; }
     STDMETHODIMP_(ULONG) Release() override
     {
@@ -63,6 +83,20 @@ struct FakePort final : IPort {
         g_ports--;
         delete this;
         return 0;
+    }
+    STDMETHODIMP_(void) AddEventToEventList(PKSEVENT_ENTRY entry) override
+    {
+        CHECK(entry != nullptr);
+        AddedEvents++;
+    }
+    STDMETHODIMP_(void) GenerateEventList(GUID* EventSet, ULONG EventId, BOOL PinEvent, ULONG PinId, BOOL NodeEvent, ULONG NodeId) override
+    {
+        CHECK(EventSet != nullptr && !NodeEvent && NodeId == ULONG(-1));
+        LastEventSet = *EventSet;
+        LastEventId = EventId;
+        LastPinEvent = PinEvent ? TRUE : FALSE;
+        LastPinId = PinId;
+        GeneratedEvents++;
     }
     STDMETHODIMP_(NTSTATUS) Init(PDEVICE_OBJECT device, PIRP, PUNKNOWN miniport, PUNKNOWN adapter, PRESOURCELIST) override
     {
@@ -81,7 +115,8 @@ struct FakePort final : IPort {
             CHECK(NT_SUCCESS(Wave->GetDeviceDescription(&description)) && description.Master);
         } else {
             CHECK(NT_SUCCESS(miniport->QueryInterface(IID_IMiniportTopology, (PVOID*)&Topology)));
-            CHECK(NT_SUCCESS(Topology->Init(adapter, nullptr, nullptr)));
+            // Pass ourselves as PPORTTOPOLOGY so TopologyMiniport can QI IID_IPortEvents.
+            CHECK(NT_SUCCESS(Topology->Init(adapter, nullptr, reinterpret_cast<PPORTTOPOLOGY>(static_cast<IPort*>(this)))));
         }
         return STATUS_SUCCESS;
     }
@@ -90,8 +125,15 @@ struct FakePort final : IPort {
 };
 
 // In the order of the driver. The names are those of the INF.
-enum { kTopology, kWave, kTopologyMic, kWaveMic, kSubdevices };
-static const PCWSTR kNames[kSubdevices] = {L"Topology", L"Wave", L"TopologyMic", L"WaveMic"};
+enum {
+    kTopology, kWave, kTopologyMic, kWaveMic,
+    kTopologyHeadphones, kWaveHeadphones, kTopologyHeadsetMic, kWaveHeadsetMic,
+    kSubdevices
+};
+static const PCWSTR kNames[kSubdevices] = {
+    L"Topology", L"Wave", L"TopologyMic", L"WaveMic",
+    L"TopologyHeadphones", L"WaveHeadphones", L"TopologyHeadsetMic", L"WaveHeadsetMic"
+};
 static FakePort* g_registered[kSubdevices];
 static int g_connections = 0;
 
@@ -139,7 +181,8 @@ NTSTATUS PcRegisterSubdevice(PDEVICE_OBJECT, PWSTR name, PUNKNOWN unknown)
     port->Name = name;
     for (int i = 0; i < kSubdevices; i++) {
         if (wcscmp(name, kNames[i])) continue;
-        CHECK(!g_registered[i] && (port->Wave != nullptr) == (i == kWave || i == kWaveMic));
+        const bool isWave = i == kWave || i == kWaveMic || i == kWaveHeadphones || i == kWaveHeadsetMic;
+        CHECK(!g_registered[i] && (port->Wave != nullptr) == isWave);
         port->AddRef();
         g_registered[i] = port;
         return STATUS_SUCCESS;
@@ -150,11 +193,13 @@ NTSTATUS PcRegisterSubdevice(PDEVICE_OBJECT, PWSTR name, PUNKNOWN unknown)
 NTSTATUS PcRegisterPhysicalConnection(PDEVICE_OBJECT, PUNKNOWN from, ULONG fromPin, PUNKNOWN to, ULONG toPin)
 {
     if (Fails()) return STATUS_UNSUCCESSFUL;
-    // Playback: wave -> topology. Capture: topology -> wave.
-    const bool mic = from == static_cast<PPORT>(g_registered[kTopologyMic]);
-    FakePort* source = g_registered[mic ? kTopologyMic : kWave];
-    FakePort* sink = g_registered[mic ? kWaveMic : kTopology];
-    CHECK(from == static_cast<PPORT>(source) && to == static_cast<PPORT>(sink));
+    FakePort* source = nullptr;
+    FakePort* sink = nullptr;
+    if (from == static_cast<PPORT>(g_registered[kWave])) { source = g_registered[kWave]; sink = g_registered[kTopology]; }
+    else if (from == static_cast<PPORT>(g_registered[kTopologyMic])) { source = g_registered[kTopologyMic]; sink = g_registered[kWaveMic]; }
+    else if (from == static_cast<PPORT>(g_registered[kWaveHeadphones])) { source = g_registered[kWaveHeadphones]; sink = g_registered[kTopologyHeadphones]; }
+    else if (from == static_cast<PPORT>(g_registered[kTopologyHeadsetMic])) { source = g_registered[kTopologyHeadsetMic]; sink = g_registered[kWaveHeadsetMic]; }
+    CHECK(source && sink && from == static_cast<PPORT>(source) && to == static_cast<PPORT>(sink));
     const KSPIN_DESCRIPTOR& out = source->Filter->Pins[fromPin].KsPinDescriptor;
     const KSPIN_DESCRIPTOR& in = sink->Filter->Pins[toPin].KsPinDescriptor;
     CHECK(out.DataFlow == KSPIN_DATAFLOW_OUT && out.Communication == KSPIN_COMMUNICATION_NONE && IsEqualGUID(*out.Category, KSCATEGORY_AUDIO));
@@ -305,7 +350,7 @@ static void TestDescriptors()
     const PCFILTER_DESCRIPTOR* topology = g_registered[0]->Filter;
     CheckFilter(wave, 2, 1);
     CheckFilter(topology, 2, 2);
-    CHECK(wave->CategoryCount == 3 && topology->CategoryCount == 2 && g_connections == 2);
+    CHECK(wave->CategoryCount == 3 && topology->CategoryCount == 2 && g_connections == 4);
     CHECK(wave->Pins[0].MaxGlobalInstanceCount == 1 && wave->Pins[0].KsPinDescriptor.Communication == KSPIN_COMMUNICATION_SINK);
     CHECK(wave->Pins[1].KsPinDescriptor.Communication == KSPIN_COMMUNICATION_NONE);
     CHECK(IsEqualGUID(*topology->Pins[1].KsPinDescriptor.Category, KSNODETYPE_SPEAKER));
@@ -847,6 +892,96 @@ static void TestMicRegistry()
     RegClear();
 }
 
+static void TestHeadsetEndpoints()
+{
+    FakePort* hphWave = g_registered[kWaveHeadphones];
+    FakePort* hphTop = g_registered[kTopologyHeadphones];
+    FakePort* hsMicWave = g_registered[kWaveHeadsetMic];
+    FakePort* hsMicTop = g_registered[kTopologyHeadsetMic];
+    CheckFilter(hphWave->Filter, 2, 1);
+    CheckFilter(hphTop->Filter, 2, 2);
+    CheckFilter(hsMicWave->Filter, 2, 1);
+    CheckFilter(hsMicTop->Filter, 2, 2);
+    CHECK(IsEqualGUID(*hphTop->Filter->Pins[kTopologyPinHeadphones].KsPinDescriptor.Category, KSNODETYPE_HEADPHONES));
+    CHECK(IsEqualGUID(*hsMicTop->Filter->Pins[kMicTopologyPinHeadsetMic].KsPinDescriptor.Category, KSNODETYPE_HEADSET_MICROPHONE));
+
+    // Check KSPROPERTY_JACK_DESCRIPTION (initially FALSE) and KSPROPERTY_JACK_DESCRIPTION2 (PRESENCE_DETECT_CAPABILITY).
+    const auto queryJack = [](FakePort* port, ULONG pin, KSJACK_DESCRIPTION* out) {
+        const PCPROPERTY_ITEM* item = Find(port->Filter->AutomationTable, KSPROPSETID_Jack, KSPROPERTY_JACK_DESCRIPTION);
+        struct { KSMULTIPLE_ITEM H; KSJACK_DESCRIPTION J; } ans = {};
+        ULONG size = sizeof(ans);
+        CHECK(Ask(port, ULONG(-1), item, KSPROPERTY_TYPE_GET, &pin, 4, &ans, &size) == STATUS_SUCCESS && ans.H.Count == 1);
+        *out = ans.J;
+    };
+    const auto queryJack2 = [](FakePort* port, ULONG pin, KSJACK_DESCRIPTION2* out) {
+        const PCPROPERTY_ITEM* item = Find(port->Filter->AutomationTable, KSPROPSETID_Jack, KSPROPERTY_JACK_DESCRIPTION2);
+        struct { KSMULTIPLE_ITEM H; KSJACK_DESCRIPTION2 J2; } ans = {};
+        ULONG size = 0;
+        CHECK(Ask(port, ULONG(-1), item, KSPROPERTY_TYPE_GET, &pin, 4, nullptr, &size) == STATUS_BUFFER_OVERFLOW && size == sizeof(ans));
+        CHECK(Ask(port, ULONG(-1), item, KSPROPERTY_TYPE_GET, &pin, 4, &ans, &size) == STATUS_SUCCESS && ans.H.Count == 1);
+        *out = ans.J2;
+    };
+
+    KSJACK_DESCRIPTION j = {};
+    KSJACK_DESCRIPTION2 j2 = {};
+    queryJack(hphTop, kTopologyPinHeadphones, &j);
+    CHECK(!j.IsConnected && j.ChannelMapping == KSAUDIO_SPEAKER_STEREO && j.PortConnection == ePortConnJack && j.GeoLocation == eGeoLocBottom);
+    queryJack2(hphTop, kTopologyPinHeadphones, &j2);
+    CHECK(j2.DeviceStateInfo == 0 && j2.JackCapabilities == JACKDESC2_PRESENCE_DETECT_CAPABILITY);
+
+    queryJack(hsMicTop, kMicTopologyPinHeadsetMic, &j);
+    CHECK(!j.IsConnected && j.ChannelMapping == 0 && j.PortConnection == ePortConnJack && j.GeoLocation == eGeoLocBottom);
+    queryJack2(hsMicTop, kMicTopologyPinHeadsetMic, &j2);
+    CHECK(j2.DeviceStateInfo == 0 && j2.JackCapabilities == JACKDESC2_PRESENCE_DETECT_CAPABILITY);
+
+    // Speakers and internal mic have JackCapabilities == 0 (static integrated devices).
+    queryJack2(g_registered[kTopology], kTopologyPinSpeaker, &j2);
+    CHECK(j2.JackCapabilities == 0);
+    queryJack2(g_registered[kTopologyMic], kMicTopologyPinMicrophone, &j2);
+    CHECK(j2.JackCapabilities == 0);
+
+    // KSEVENT_PINCAPS_JACKINFOCHANGE on both pin and filter automation tables.
+    const PCAUTOMATION_TABLE* hphPinAuto = hphTop->Filter->Pins[kTopologyPinHeadphones].AutomationTable;
+    const PCAUTOMATION_TABLE* hsMicPinAuto = hsMicTop->Filter->Pins[kMicTopologyPinHeadsetMic].AutomationTable;
+    CHECK(hphPinAuto && hphPinAuto->EventCount == 1 && IsEqualGUID(*hphPinAuto->Events[0].Set, KSEVENTSETID_PinCapsChange) &&
+          hphPinAuto->Events[0].Id == KSEVENT_PINCAPS_JACKINFOCHANGE);
+    CHECK(hsMicPinAuto && hsMicPinAuto->EventCount == 1 && IsEqualGUID(*hsMicPinAuto->Events[0].Set, KSEVENTSETID_PinCapsChange) &&
+          hsMicPinAuto->Events[0].Id == KSEVENT_PINCAPS_JACKINFOCHANGE);
+
+    KSEVENT_ENTRY dummyEntry = {};
+    PCEVENT_REQUEST evReq = {};
+    evReq.MajorTarget = static_cast<PUNKNOWN>(hphTop->Topology);
+    evReq.EventItem = &hphPinAuto->Events[0];
+    evReq.EventEntry = &dummyEntry;
+    evReq.Verb = PCEVENT_VERB_ADD;
+    CHECK(hphPinAuto->Events[0].Handler(&evReq) == STATUS_SUCCESS && hphTop->AddedEvents == 1);
+
+    // Plug/unplug transitions flip IsConnected and fire IPortEvents::GenerateEventList.
+    Adapter* adapter = EpiAudioCurrentAdapter();
+    CHECK(adapter != nullptr);
+    adapter->SetJackConnected(Endpoint::Headphones, true);
+    queryJack(hphTop, kTopologyPinHeadphones, &j);
+    CHECK(j.IsConnected == TRUE && hphTop->GeneratedEvents == 1 && hphTop->LastPinEvent &&
+          hphTop->LastPinId == kTopologyPinHeadphones && hphTop->LastEventId == KSEVENT_PINCAPS_JACKINFOCHANGE &&
+          IsEqualGUID(hphTop->LastEventSet, KSEVENTSETID_PinCapsChange));
+    // Redundant set does not spam events.
+    adapter->SetJackConnected(Endpoint::Headphones, true);
+    CHECK(hphTop->GeneratedEvents == 1);
+    adapter->SetJackConnected(Endpoint::Headphones, false);
+    queryJack(hphTop, kTopologyPinHeadphones, &j);
+    CHECK(j.IsConnected == FALSE && hphTop->GeneratedEvents == 2);
+
+    adapter->SetJackConnected(Endpoint::HeadsetMic, true);
+    queryJack(hsMicTop, kMicTopologyPinHeadsetMic, &j);
+    CHECK(j.IsConnected == TRUE && hsMicTop->GeneratedEvents == 1 && hsMicTop->LastPinId == kMicTopologyPinHeadsetMic);
+    adapter->SetJackConnected(Endpoint::HeadsetMic, false);
+    queryJack(hsMicTop, kMicTopologyPinHeadsetMic, &j);
+    CHECK(j.IsConnected == FALSE && hsMicTop->GeneratedEvents == 2);
+
+    // Opt-in gate: HeadsetEnable defaults to 0, so Headphones stream never touches hardware.
+    CHECK(!adapter->Core().IsHeadsetEnabled());
+}
+
 int main()
 {
     static DRIVER_OBJECT driver;
@@ -870,6 +1005,7 @@ int main()
     TestMicTopology();
     TestMicStream();
     TestMicRegistry();
+    TestHeadsetEndpoints();
 
     // A second device does not disturb the first one.
     CHECK(!NT_SUCCESS(g_startDevice(&g_otherDevice, nullptr, nullptr)) && g_power);
@@ -881,7 +1017,7 @@ int main()
     CHECK(!g_ports && g_pool == base);
 
     // Every PortCls call fails once: nothing leaks and nothing stays registered.
-    CHECK(steps == 15);                     // power, 3 for each subdevice, 2 connections
+    CHECK(steps == 29);                     // power, 3 for each of 8 subdevices, 4 connections
     for (int i = 1; i <= steps; i++) {
         CHECK(!NT_SUCCESS(Start(i)) && !g_power);
         ReleaseSubdevices();

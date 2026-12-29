@@ -19,7 +19,7 @@ if not defined TFA_CNT set "TFA_CNT=%ROOT%\..\stock-rom\vx\firmware\tfa98xx.cnt"
 if not exist "%TFA_CNT%" set "TFA_CNT="
 set "TESTS=%~1"
 set "PART=%~2"
-if not defined TESTS set "TESTS=epii2c_tfa_test q6apr_test tfa9873_test tlmm_i2c_test probe_flow_test wavert_engine_test portcls_glue_test protect_test mic_probe_test duplex_capture_test"
+if not defined TESTS set "TESTS=epii2c_tfa_test q6apr_test tfa9873_test tlmm_i2c_test probe_flow_test wavert_engine_test portcls_glue_test protect_test mic_probe_test duplex_capture_test headset_test"
 for %%T in (%TESTS%) do call :run %%T || exit /b 1
 echo HOST_TESTS_OK: %TESTS%
 exit /b 0
@@ -34,7 +34,13 @@ set "OUT=%ROOT%\build\test\%1"
 if not exist "%OUT%" mkdir "%OUT%"
 echo === %1 ===
 if "%1"=="portcls_glue_test" goto :glue
+if "%1"=="headset_test" goto :headset
 cl /nologo /EHsc /W4 /WX /O2 /std:c++17 /utf-8 /Fo"%OUT%\\" /Fd"%OUT%\\" /Fe"%OUT%\%1.exe" "%SOURCE%" || exit /b 1
+"%OUT%\%1.exe" %ARGUMENT% || exit /b 1
+exit /b 0
+
+:headset
+cl /nologo /EHsc /W4 /WX /O2 /Zi /fsanitize=address /std:c++17 /utf-8 /Fo"%OUT%\\" /Fd"%OUT%\\" /Fe"%OUT%\%1.exe" "%SOURCE%" "%ROOT%\src\epi_q6apr.cxx" || exit /b 1
 "%OUT%\%1.exe" %ARGUMENT% || exit /b 1
 exit /b 0
 
@@ -47,7 +53,7 @@ set "INCLUDE="
 cl %GLUE% /GS- /X /external:I "%KM%\km" /external:I "%KM%\km\crt" /external:I "%KM%\shared" /external:I "%VCToolsInstallDir%include" /Fo"%OUT%\\" /Fd"%OUT%\glue.pdb" ^
  "%ROOT%\src\driver\driver.cxx" "%ROOT%\src\driver\wave.cxx" "%ROOT%\src\driver\topology.cxx" "%ROOT%\src\epi_audio_device.cxx" ^
  "%ROOT%\src\epi_audio_engine.cxx" "%ROOT%\src\epi_capture_engine.cxx" "%ROOT%\src\epi_stream_client.cxx" ^
- "%ROOT%\src\epi_speaker_hw.cxx" "%ROOT%\src\epi_mic_hw.cxx" "%ROOT%\src\epi_apr_hub.cxx" "%ROOT%\src\epi_glink.cxx" "%ROOT%\src\epi_q6apr.cxx" ^
+ "%ROOT%\src\epi_speaker_hw.cxx" "%ROOT%\src\epi_mic_hw.cxx" "%ROOT%\src\epi_headset_hw.cxx" "%ROOT%\src\epi_apr_hub.cxx" "%ROOT%\src\epi_glink.cxx" "%ROOT%\src\epi_q6apr.cxx" ^
  "%ROOT%\src\epi_tfa9873.cxx" "%SOURCE%" || exit /b 1
 endlocal
 cl /nologo /c /EHsc /W4 /WX /O2 /MT /std:c++17 /Fo"%OUT%\\" "%ROOT%\tests\portcls_stubs.cxx" || exit /b 1

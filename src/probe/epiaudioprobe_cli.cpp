@@ -44,6 +44,12 @@ const char* LpassStatusName(INT32 code)
     return code <= 0 && code > -static_cast<INT32>(ARRAYSIZE(names)) ? names[-code] : "?";
 }
 
+const char* FsaStatusName(INT32 code)
+{
+    static const char* const names[] = {"Ok", "BusError", "WrongChip", "VerifyFailed", "InvalidMode"};
+    return code <= 0 && code > -static_cast<INT32>(ARRAYSIZE(names)) ? names[-code] : "?";
+}
+
 const char* NtStatusName(INT32 code)
 {
     switch (static_cast<UINT32>(code)) {
@@ -550,6 +556,103 @@ void Print(const EPIAP_MIC_BUS_RESULT& r)
     PrintMicHw(r.Hw, r.Flags);
 }
 
+void PrintFsaSnap(const char* label, const EPIAP_FSA_SNAPSHOT& s)
+{
+    std::printf("  %-8s ID=0x%02X 04=0x%02X 05=0x%02X 06=0x%02X 07=0x%02X 12=0x%02X 17=0x%02X\n",
+                label, s.DeviceId, s.Settings, s.Control, s.Status0, s.Status1, s.FuncEnable, s.JackStatus);
+}
+
+void Print(const EPIAP_HEADSET_PROBE_RESULT& r)
+{
+    static const char* const regNames[EPIAP_HPH_REG_COUNT] = {
+        "VA version 0", "VA version 1", "LPI pin 3 (RX clk)", "LPI pin 4 (RX d0)", "LPI pin 5 (RX d1)",
+        "LPI slew", "RX TOP_CFG0", "RX MCLK_CTL", "RX FS_CNT_CTL", "RX SWR_CTL", "SWR RX gate"
+    };
+    std::printf("[FSA4480] EpiI2c bus 0, addr 0x42 (expected ID 0xF1)\n");
+    PrintStep("open EpiI2c", r.FsaOpen, NtStatusName, true);
+    PrintStep("dump 0x00..0x1F", r.FsaDump, FsaStatusName);
+    if (r.FsaDump.Ran && r.FsaDump.Code == 0) {
+        std::printf("  DEVICE_ID=0x%02X 04(EN)=0x%02X 05(SEL)=0x%02X 06(ST0)=0x%02X 07(ST1)=0x%02X 12(FN)=0x%02X 17(JK)=0x%02X\n",
+                    r.FsaRegs[0], r.FsaRegs[4], r.FsaRegs[5], r.FsaRegs[6], r.FsaRegs[7], r.FsaRegs[0x12], r.FsaRegs[0x17]);
+        for (UINT32 i = 0; i < EPIAP_FSA_REG_COUNT; ++i)
+            std::printf("%s %02X=%02X%s", i % 8 ? "" : "  regs", i, r.FsaRegs[i], i % 8 == 7 ? "\n" : "");
+    }
+    std::printf("[UCSI] optional read-only mailbox (0x80330FA4)\n");
+    PrintStep("query UCSI", r.UcsiQuery, NtStatusName, true);
+    if (r.UcsiAvailable)
+        std::printf("  version=0x%08X CCI=0x%08X connected=%u partnerType=%u audioAcc=%s (msg0=0x%08X)\n",
+                    r.UcsiVersion, r.UcsiCci, r.UcsiConnected, r.UcsiPartnerType, r.UcsiAudioAccessory ? "YES" : "NO", r.UcsiMessageIn0);
+    std::printf("[PM7325] L17 (cdc-vdd-buck, needed for HPHL/HPHR) & L18\n");
+    PrintStep("open SPMI", r.OpenSpmi, NtStatusName, true);
+    static const char* const states[3] = {"UNKNOWN", "OFF", "ON"};
+    for (UINT32 i = 0; i < 2; ++i) {
+        const EPIAP_RAIL& a = r.Rail[i];
+        std::printf("  L%u (0x%04X): %s, %u mV, EN_CTL=0x%02X\n", 17 + i, a.Page, a.State < 3 ? states[a.State] : "?", a.Millivolts, a.EnCtl);
+    }
+    PrintGlink(r.Glink);
+    std::printf("[LPASS RX] votes 3+4, clocks 0x30E/0x30F (22.5792 MHz), read-only\n");
+    PrintAprStep("vote block 3", r.VoteMacro);
+    PrintAprStep("vote block 4", r.VoteDcodec);
+    PrintAprStep("clock 0x30E on", r.RxMclk);
+    PrintAprStep("clock 0x30F on", r.RxNpl);
+    PrintStep("map RxReadOnly", r.Map, NtStatusName, true);
+    PrintLpassStep("read RX regs", r.Read);
+    for (UINT32 i = 0; i < EPIAP_HPH_REG_COUNT; ++i) {
+        const EPIAP_MIC_REG& a = r.Regs[i];
+        if (!a.Read) std::printf("  0x%08X  --------  %-20s (not reached)\n", a.Address, regNames[i]);
+        else std::printf("  0x%08X  %08X  %-20s\n", a.Address, a.Value, regNames[i]);
+    }
+    PrintAprStep("clock 0x30F off", r.RxNplOff);
+    PrintAprStep("clock 0x30E off", r.RxMclkOff);
+    PrintAprStep("release block 4", r.DevoteDcodec);
+    PrintAprStep("release block 3", r.DevoteMacro);
+}
+
+void Print(const EPIAP_FSA_SWITCH_RESULT& r)
+{
+    static const char* const modes[3] = {"usb", "ctia", "omtp"};
+    std::printf("[FSA4480 SWITCH] target=%s (break-before-make)\n", r.Mode < 3 ? modes[r.Mode] : "?");
+    PrintStep("open EpiI2c", r.Open, NtStatusName, true);
+    PrintStep("probe (0xF1)", r.Probe, FsaStatusName);
+    PrintStep("switch + verify", r.Switch, FsaStatusName);
+    PrintFsaSnap("before", r.Before);
+    PrintFsaSnap("after", r.After);
+}
+
+void Print(const EPIAP_HPH_TONE_RESULT& r)
+{
+    std::printf("[HPH-TONE] %u ms, %d dBFS, %s, HPH gain %u (AFE 0xB030, session 3)\n",
+                r.DurationMs, r.AmplitudeDb, r.Mode == EPIAP_FSA_MODE_OMTP ? "omtp" : "ctia", r.Gain);
+    PrintSmmu("before", r.SmmuBefore);
+    PrintStep("allocate buffer", r.Alloc, NtStatusName, true);
+    PrintGlink(r.Glink);
+    PrintStep("FSA4480 audio", r.FsaSwitch, FsaStatusName);
+    PrintAprStep("vote macro", r.VoteMacro);
+    PrintAprStep("vote dcodec", r.VoteDcodec);
+    PrintAprStep("RX MCLK 0x30E", r.RxMclk);
+    PrintAprStep("RX NPL 0x30F", r.RxNpl);
+    PrintLpassStep("RX pins", r.RxPins);
+    PrintLpassStep("RX clocks", r.RxClocks);
+    PrintLpassStep("SWR RX start", r.RxSwrStart);
+    PrintLpassStep("SWR RX enum", r.RxEnumerate);
+    std::printf("  TX slave device %u, RX slave device %u\n", r.TxSwrDevice, r.RxSwrDevice);
+    PrintLpassStep("WCD9385 HPH", r.HphEnable);
+    PrintAprStep("AFE 0xB030 cfg", r.PortConfig);
+    PrintAprStep("AFE 0xB030 start", r.PortStart);
+    PrintLpassStep("RX interp", r.RxInterp);
+    PrintLpassStep("SWR RX ports", r.RxPorts);
+    PrintAprStep("ASM open S3", r.AsmOpen);
+    PrintAprStep("ASM map", r.AsmMap);
+    PrintAprStep("ASM format", r.AsmFormat);
+    PrintAprStep("ADM open", r.AdmOpen);
+    PrintAprStep("ADM matrix", r.AdmMatrix);
+    PrintAprStep("ASM run", r.AsmRun);
+    PrintStep("stream", r.Stream, NtStatusName, true);
+    std::printf("  periods: %u planned, %u written, %u done, %u errors\n",
+                r.PeriodsTotal, r.PeriodsWritten, r.PeriodsDone, r.WriteErrors);
+    PrintStep("FSA4480 USB restore", r.FsaRestore, FsaStatusName);
+}
+
 void Print(const EPIAP_MIC_RECORD_RESULT& r)
 {
     if (r.Channels == 2) std::printf("[RECORD] stereo: left AMIC%u, right AMIC%u", r.Input[0], r.Input[1]);
@@ -725,6 +828,9 @@ int Usage()
                 "       epiaudioprobe.exe [micswr|miccodec] [cpu0]\n"
                 "       epiaudioprobe.exe rec [ms] [mono|stereo] [gain] [out.wav] [amicN|amicN_M] [cpu0]\n"
                 "       epiaudioprobe.exe micscan [ms] [gain] [cpu0]\n"
+                "       epiaudioprobe.exe headset-probe\n"
+                "       epiaudioprobe.exe fsa-audio [usb|ctia|omtp]\n"
+                "       epiaudioprobe.exe hph-tone [ms] [peak_dbfs] [ctia|omtp]\n"
                 "  adsp  GLINK/APR connection and ADSP service versions\n"
                 "  afe   start PRIMARY_MI2S_RX for 100 ms, silent\n"
                 "  tfa   reset and identify both TFA9873 amplifiers\n"
@@ -829,6 +935,34 @@ bool ParseRecord(int argc, char** argv, EPIAP_MIC_RECORD_INPUT* in, const char**
     return true;
 }
 
+bool ParseFsaSwitch(int argc, char** argv, EPIAP_FSA_SWITCH_INPUT* in)
+{
+    if (argc > 3) return false;
+    if (argc == 2 || !_stricmp(argv[2], "usb")) { in->Mode = EPIAP_FSA_MODE_USB; return true; }
+    if (!_stricmp(argv[2], "ctia")) { in->Mode = EPIAP_FSA_MODE_CTIA; return true; }
+    if (!_stricmp(argv[2], "omtp")) { in->Mode = EPIAP_FSA_MODE_OMTP; return true; }
+    return false;
+}
+
+bool ParseHphTone(int argc, char** argv, EPIAP_HPH_TONE_INPUT* in)
+{
+    long duration = 1500;
+    long level = -24;
+    in->Mode = EPIAP_FSA_MODE_CTIA;
+    in->Gain = 0xFFFFFFFFu;
+    if (argc > 5) return false;
+    if (argc > 2 && !ParseNumber(argv[2], 100, 5000, &duration)) return false;
+    if (argc > 3 && !ParseNumber(argv[3], -60, -12, &level)) return false;
+    if (argc > 4) {
+        if (!_stricmp(argv[4], "ctia")) in->Mode = EPIAP_FSA_MODE_CTIA;
+        else if (!_stricmp(argv[4], "omtp")) in->Mode = EPIAP_FSA_MODE_OMTP;
+        else return false;
+    }
+    in->DurationMs = static_cast<UINT32>(duration);
+    in->AmplitudeDb = level;
+    return true;
+}
+
 } // namespace
 
 int main(int argc, char** argv)
@@ -841,12 +975,21 @@ int main(int argc, char** argv)
     const bool scan = !_stricmp(test, "micscan");
     const bool micSwr = !_stricmp(test, "micswr");
     const bool micCodec = !_stricmp(test, "miccodec");
+    const bool headsetProbe = !_stricmp(test, "headset-probe");
+    const bool fsaAudio = !_stricmp(test, "fsa-audio");
+    const bool hphTone = !_stricmp(test, "hph-tone");
     EPIAP_MIC_RECORD_INPUT recInput = {};
     EPIAP_MIC_BUS_INPUT busInput = {};
+    EPIAP_FSA_SWITCH_INPUT fsaInput = {};
+    EPIAP_HPH_TONE_INPUT hphInput = {};
     const char* wav = nullptr;
     if (rec || scan || micSwr || micCodec) recInput.Flags = busInput.Flags = ParseFifo(&argc, argv);
-    if (tone ? !ParseTone(argc, argv, &toneInput) : rec ? !ParseRecord(argc, argv, &recInput, &wav)
-             : scan ? !ParseScan(argc, argv, &recInput) : argc != 2) return Usage();
+    if (tone ? !ParseTone(argc, argv, &toneInput)
+             : rec ? !ParseRecord(argc, argv, &recInput, &wav)
+             : scan ? !ParseScan(argc, argv, &recInput)
+             : fsaAudio ? !ParseFsaSwitch(argc, argv, &fsaInput)
+             : hphTone ? !ParseHphTone(argc, argv, &hphInput)
+             : argc != 2) return Usage();
     const bool micPower = !_stricmp(test, "micpower");
     const bool micVote = !_stricmp(test, "micvote");
     const bool micRegs = !_stricmp(test, "micregs");
@@ -856,7 +999,8 @@ int main(int argc, char** argv)
     const bool tfa = all || !_stricmp(test, "tfa");
     const bool afe = all || !_stricmp(test, "afe");
     const bool pll = all || !_stricmp(test, "pll");
-    if (!adsp && !tfa && !afe && !pll && !smmu && !tone && !micPower && !micVote && !micRegs && !micSwr && !micCodec && !rec && !scan)
+    if (!adsp && !tfa && !afe && !pll && !smmu && !tone && !micPower && !micVote && !micRegs && !micSwr && !micCodec && !rec && !scan &&
+        !headsetProbe && !fsaAudio && !hphTone)
         return Usage();
 
     HANDLE device = CreateFileW(EPIAP_WIN32_NAME, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
@@ -881,6 +1025,9 @@ int main(int argc, char** argv)
     if (micCodec) ok = Run<EPIAP_MIC_BUS_RESULT>(device, "MICCODEC", IOCTL_EPIAUDIO_MIC_CODEC, &busInput, sizeof(busInput)) && ok;
     if (rec) ok = Record(device, recInput, wav) && ok;
     if (scan) ok = ScanMics(device, recInput) && ok;
+    if (headsetProbe) ok = Run<EPIAP_HEADSET_PROBE_RESULT>(device, "HEADSET-PROBE", IOCTL_EPIAUDIO_HEADSET_PROBE) && ok;
+    if (fsaAudio) ok = Run<EPIAP_FSA_SWITCH_RESULT>(device, "FSA-AUDIO", IOCTL_EPIAUDIO_FSA_SWITCH, &fsaInput, sizeof(fsaInput)) && ok;
+    if (hphTone) ok = Run<EPIAP_HPH_TONE_RESULT>(device, "HPH-TONE", IOCTL_EPIAUDIO_HPH_TONE, &hphInput, sizeof(hphInput)) && ok;
     CloseHandle(device);
     return ok ? 0 : 1;
 }

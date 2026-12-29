@@ -78,6 +78,7 @@ static BOOLEAN ExDeleteTimer(PEX_TIMER t, BOOLEAN, BOOLEAN, void*)
 #include "../src/epi_capture_engine.cxx"
 #include "../src/epi_speaker_hw.cxx"
 #include "../src/epi_mic_hw.cxx"
+#include "../src/epi_headset_hw.cxx"
 #include "../src/epi_audio_device.cxx"
 
 static bool Near(double a, double b, double tolerance) { return std::fabs(a - b) <= tolerance; }

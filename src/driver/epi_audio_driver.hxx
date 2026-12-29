@@ -27,11 +27,25 @@ void __cdecl operator delete(void* p, POOL_FLAGS flags, ULONG tag) noexcept;
 
 // Pin numbers. The bridge pins are connected with each other by StartDevice().
 enum : ULONG { kWavePinSink = 0, kWavePinBridge = 1 };
-enum : ULONG { kTopologyPinBridge = 0, kTopologyPinSpeaker = 1 };
-enum : ULONG { kMicTopologyPinMicrophone = 0, kMicTopologyPinBridge = 1 };
+enum : ULONG { kTopologyPinBridge = 0, kTopologyPinSpeaker = 1, kTopologyPinHeadphones = 1 };
+enum : ULONG { kMicTopologyPinMicrophone = 0, kMicTopologyPinHeadsetMic = 0, kMicTopologyPinBridge = 1 };
 enum : ULONG { kMicWavePinBridge = 0, kMicWavePinCapture = 1 };
 
-enum class Endpoint : ULONG { Speaker, Mic };
+enum class Endpoint : ULONG { Speaker = 0, Mic = 1, Headphones = 2, HeadsetMic = 3 };
+constexpr ULONG kEndpointCount = 4;
+
+constexpr bool IsCaptureEndpoint(Endpoint endpoint)
+{
+    return endpoint == Endpoint::Mic || endpoint == Endpoint::HeadsetMic;
+}
+constexpr bool IsDynamicJackEndpoint(Endpoint endpoint)
+{
+    return endpoint == Endpoint::Headphones || endpoint == Endpoint::HeadsetMic;
+}
+constexpr ULONG JackPinOf(Endpoint endpoint)
+{
+    return IsCaptureEndpoint(endpoint) ? ULONG(kMicTopologyPinMicrophone) : ULONG(kTopologyPinSpeaker);
+}
 
 // Owns the device. The miniports and PortCls (for power management) hold references.
 class Adapter final : public IAdapterPowerManagement3, public CUnknown {
@@ -45,22 +59,39 @@ public:
     epi::audio::AudioCore& Core() { return *core_; }
     epi::audio::StreamDevice& Device(Endpoint endpoint)
     {
-        if (endpoint == Endpoint::Mic) return core_->Mic();
-        return core_->Speaker();
+        switch (endpoint) {
+        case Endpoint::Mic: return core_->Mic();
+        case Endpoint::Headphones: return core_->Headphones();
+        case Endpoint::HeadsetMic: return core_->HeadsetMic();
+        default: return core_->Speaker();
+        }
     }
     PDEVICE_OBJECT Owner() const { return owner_; }
     // One stream at a time for each endpoint.
     bool ClaimStream(Endpoint endpoint) { return InterlockedCompareExchange(&streams_[ULONG(endpoint)], 1, 0) == 0; }
     void ReturnStream(Endpoint endpoint) { InterlockedExchange(&streams_[ULONG(endpoint)], 0); }
 
+    // Dynamic jack state and PortCls KSEVENT_PINCAPS_JACKINFOCHANGE notification.
+    bool IsJackConnected(Endpoint endpoint) const;
+    void RegisterJackEvents(Endpoint endpoint, PPORTEVENTS portEvents);
+    void UnregisterJackEvents(Endpoint endpoint);
+    void SetJackConnected(Endpoint endpoint, bool connected);
+
 private:
-    Adapter() : CUnknown(nullptr) {}
+    Adapter() : CUnknown(nullptr) { KeInitializeSpinLock(&jackLock_); }
     void SetPower(DEVICE_POWER_STATE state);
 
     PDEVICE_OBJECT owner_ = nullptr;
     epi::audio::AudioCore* core_ = nullptr;
-    volatile LONG streams_[2] = {};
+    volatile LONG streams_[kEndpointCount] = {};
+    KSPIN_LOCK jackLock_ = {};
+    PPORTEVENTS jackEvents_[kEndpointCount] = {};
 };
+
+#ifdef EPI_AUDIO_HOST_GLUE
+// Exposed only for host glue tests to exercise live jack transitions through PortCls.
+Adapter* EpiAudioCurrentAdapter();
+#endif
 
 NTSTATUS CreateWaveMiniport(Adapter* adapter, Endpoint endpoint, PUNKNOWN* out);
 NTSTATUS CreateTopologyMiniport(Adapter* adapter, Endpoint endpoint, PUNKNOWN* out);

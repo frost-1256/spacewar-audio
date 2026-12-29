@@ -194,28 +194,84 @@ void CaptureDevice::Report(EngineEvent event, HwStatus status)
 }
 
 // ---------------------------------------------------------------------------------------
-// Both
+// USB-C analog headset
 // ---------------------------------------------------------------------------------------
-void AudioCore::Init(const AudioDeviceHost& speaker, const CaptureDeviceHost& mic)
+void HeadphonesDevice::Init(const HeadphonesDeviceHost& host, AprHub* hub)
+{
+    InitPump();
+    host_ = host;
+    hw_.Init(&wake_, hub);
+    engine_.Init(this, &hw_, &volume_);
+}
+
+AudioConfig HeadphonesDevice::ReadConfig()
+{
+    return host_.ReadConfig ? host_.ReadConfig() : AudioConfig{0, false, false};
+}
+
+void HeadphonesDevice::Report(EngineEvent event, HwStatus status)
+{
+    if (host_.Report) host_.Report(*this, event, status);
+}
+
+void HeadsetMicDevice::Init(const HeadsetMicDeviceHost& host, AprHub* hub)
+{
+    InitPump();
+    host_ = host;
+    hw_.Init(&wake_, hub);
+    engine_.Init(this, &hw_, &volume_);
+}
+
+CaptureConfig HeadsetMicDevice::ReadCaptureConfig()
+{
+    return host_.ReadConfig ? host_.ReadConfig() : kMicConfigDefault;
+}
+
+void HeadsetMicDevice::Report(EngineEvent event, HwStatus status)
+{
+    if (host_.Report) host_.Report(*this, event, status);
+}
+
+// ---------------------------------------------------------------------------------------
+// All endpoints
+// ---------------------------------------------------------------------------------------
+void AudioCore::Init(const AudioDeviceHost& speaker, const CaptureDeviceHost& mic,
+                     const HeadphonesDeviceHost& headphones, const HeadsetMicDeviceHost& headsetMic)
 {
     hub_.Init();
     speaker_.Init(speaker, &hub_);
     mic_.Init(mic, &hub_);
+    headphones_.Init(headphones, &hub_);
+    headsetMic_.Init(headsetMic, &hub_);
+    InterlockedExchange(&headphonesConnected_, 0);
+    InterlockedExchange(&headsetMicConnected_, 0);
+}
+
+void AudioCore::SetHeadsetEnabled(bool enabled)
+{
+    headphones_.SetEnabled(enabled);
+    headsetMic_.SetEnabled(enabled);
 }
 
 void AudioCore::SetPower(bool on)
 {
     speaker_.RequestPower(on);
     mic_.RequestPower(on);
+    headphones_.RequestPower(on);
+    headsetMic_.RequestPower(on);
     if (on) return;
     speaker_.WaitPowerOff();
     mic_.WaitPowerOff();
+    headphones_.WaitPowerOff();
+    headsetMic_.WaitPowerOff();
 }
 
 void AudioCore::CloseStreams()
 {
     speaker_.CloseStream();
     mic_.CloseStream();
+    headphones_.CloseStream();
+    headsetMic_.CloseStream();
 }
 
 } // namespace audio

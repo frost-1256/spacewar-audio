@@ -28,6 +28,10 @@ extern "C" NTSYSAPI NTSTATUS NTAPI ZwFlushBuffersFile(HANDLE FileHandle, PIO_STA
 #include "../epi_tlmm_i2c.hxx"
 #include "../epi_tone.hxx"
 #include "../epi_lpass_tx.hxx"
+#include "../epi_lpass_rx.hxx"
+#include "../epi_fsa4480.hxx"
+#include "../epi_i2c_tfa.hxx"
+#include "../epi_usbc_audio.hxx"
 #include "../epi_wcd938x.hxx"
 #include "epi_audio_probe_ioctl.h"
 
@@ -996,6 +1000,7 @@ NTSTATUS RunTone(PIRP Irp, ULONG InputLength, ULONG OutputLength)
 }
 
 #include "epi_mic_probe.hxx"
+#include "epi_headset_probe.hxx"
 
 NTSTATUS Complete(PIRP Irp, NTSTATUS Status)
 {
@@ -1036,6 +1041,9 @@ static NTSTATUS DispatchControl(PDEVICE_OBJECT, PIRP Irp)
     case IOCTL_EPIAUDIO_MIC_SWR:       return Complete(Irp, RunMicBus(Irp, input, length, FALSE));
     case IOCTL_EPIAUDIO_MIC_CODEC:     return Complete(Irp, RunMicBus(Irp, input, length, TRUE));
     case IOCTL_EPIAUDIO_MIC_RECORD:    return Complete(Irp, RunMicRecord(Irp, input, length));
+    case IOCTL_EPIAUDIO_HEADSET_PROBE: return Complete(Irp, RunRequest<EPIAP_HEADSET_PROBE_RESULT>(Irp, length, HeadsetProbe));
+    case IOCTL_EPIAUDIO_FSA_SWITCH:    return Complete(Irp, RunFsaSwitch(Irp, input, length));
+    case IOCTL_EPIAUDIO_HPH_TONE:      return Complete(Irp, RunHphTone(Irp, input, length));
     default:                           return Complete(Irp, STATUS_INVALID_DEVICE_REQUEST);
     }
 }

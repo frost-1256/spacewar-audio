@@ -33,6 +33,11 @@
 #define IOCTL_EPIAUDIO_MIC_CODEC        EPIAP_CTL(10)   /* the same */
 #define IOCTL_EPIAUDIO_MIC_RECORD       EPIAP_CTL(11)   /* in: EPIAP_MIC_RECORD_INPUT, out: EPIAP_MIC_RECORD_RESULT + samples */
 
+/* USB-C analog headset (Part A Stage 0/1). */
+#define IOCTL_EPIAUDIO_HEADSET_PROBE    EPIAP_CTL(12)   /* out: EPIAP_HEADSET_PROBE_RESULT; read-only */
+#define IOCTL_EPIAUDIO_FSA_SWITCH       EPIAP_CTL(13)   /* in: EPIAP_FSA_SWITCH_INPUT, out: EPIAP_FSA_SWITCH_RESULT */
+#define IOCTL_EPIAUDIO_HPH_TONE         EPIAP_CTL(14)   /* in: EPIAP_HPH_TONE_INPUT, out: EPIAP_HPH_TONE_RESULT */
+
 #define EPIAP_MAGIC             0x50414550u     /* 'PEAP' */
 #define EPIAP_VERSION           4u
 
@@ -548,6 +553,145 @@ typedef struct _EPIAP_MIC_RECORD_RESULT
 } EPIAP_MIC_RECORD_RESULT;
 #define EPIAP_MIC_PCM_BYTES(ms, channels)   ((ms) * (EPIAP_MIC_RATE / 1000u) * 2u * (channels))
 
+/* ---------------------------------------------------------------------------------------------
+ * USB-C Analog Headset (Stage 0/1)
+ * --------------------------------------------------------------------------------------------- */
+
+#define EPIAP_FSA_REG_COUNT     32u
+#define EPIAP_FSA_MODE_USB      0u
+#define EPIAP_FSA_MODE_CTIA     1u
+#define EPIAP_FSA_MODE_OMTP     2u
+
+#define EPIAP_HPH_REG_COUNT     11u
+typedef struct _EPIAP_FSA_SNAPSHOT
+{
+    UINT8 DeviceId;
+    UINT8 Settings;             /* 0x04 */
+    UINT8 Control;              /* 0x05 */
+    UINT8 Status0;              /* 0x06 */
+    UINT8 Status1;              /* 0x07 */
+    UINT8 FuncEnable;           /* 0x12 */
+    UINT8 JackStatus;           /* 0x17 */
+    UINT8 Reserved;
+} EPIAP_FSA_SNAPSHOT;
+
+typedef struct _EPIAP_HEADSET_PROBE_RESULT
+{
+    EPIAP_HEADER    Header;
+    EPIAP_STEP      FsaOpen;            /* NTSTATUS / FsaStatus */
+    EPIAP_STEP      FsaDump;            /* FsaStatus */
+    UINT8           FsaRegs[EPIAP_FSA_REG_COUNT];
+    EPIAP_STEP      UcsiQuery;          /* NTSTATUS */
+    UINT32          UcsiAvailable;
+    UINT32          UcsiConnected;
+    UINT32          UcsiPartnerType;    /* 6 == Audio Accessory */
+    UINT32          UcsiAudioAccessory;
+    UINT32          UcsiVersion;
+    UINT32          UcsiCci;
+    UINT32          UcsiMessageIn0;
+    EPIAP_STEP      OpenSpmi;           /* NTSTATUS */
+    EPIAP_RAIL      Rail[2];            /* L17 (0xD100), L18 (0xD200) */
+    EPIAP_GLINK     Glink;
+    EPIAP_STEP      Query;              /* EPI_APR_STATUS */
+    EPIAP_STEP      VoteMacro;          /* block 3 */
+    EPIAP_STEP      VoteDcodec;         /* block 4 */
+    EPIAP_STEP      RxMclk;             /* 0x30E, 22.5792 MHz */
+    EPIAP_STEP      RxNpl;              /* 0x30F, 22.5792 MHz */
+    EPIAP_STEP      RxNplOff;
+    EPIAP_STEP      RxMclkOff;
+    EPIAP_STEP      DevoteDcodec;
+    EPIAP_STEP      DevoteMacro;
+    UINT32          HandleMacro, HandleDcodec;
+    UINT32          VotesLeft;
+    EPIAP_STEP      Map;                /* NTSTATUS */
+    EPIAP_STEP      Read;               /* LpassStatus */
+    UINT32          Unexpected;
+    EPIAP_MIC_REG   Regs[EPIAP_HPH_REG_COUNT];
+} EPIAP_HEADSET_PROBE_RESULT;
+
+typedef struct _EPIAP_FSA_SWITCH_INPUT
+{
+    UINT32 Mode;                        /* EPIAP_FSA_MODE_* (0=usb, 1=ctia, 2=omtp) */
+} EPIAP_FSA_SWITCH_INPUT;
+
+typedef struct _EPIAP_FSA_SWITCH_RESULT
+{
+    EPIAP_HEADER       Header;
+    UINT32             Mode;
+    EPIAP_STEP         Open;            /* NTSTATUS */
+    EPIAP_STEP         Probe;           /* FsaStatus */
+    EPIAP_STEP         Switch;          /* FsaStatus */
+    EPIAP_FSA_SNAPSHOT Before;
+    EPIAP_FSA_SNAPSHOT After;
+} EPIAP_FSA_SWITCH_RESULT;
+
+typedef struct _EPIAP_HPH_TONE_INPUT
+{
+    UINT32 DurationMs;                  /* 0: 1500; clamped 100..5000 */
+    INT32  AmplitudeDb;                 /* 0: -24; clamped -60..-12 */
+    UINT32 Mode;                        /* EPIAP_FSA_MODE_CTIA (1) or _OMTP (2); 0 defaults to CTIA */
+    UINT32 Gain;                        /* WCD9385 HPH analog gain 0..20; 0xFFFFFFFF = default 16 */
+} EPIAP_HPH_TONE_INPUT;
+
+typedef struct _EPIAP_HPH_TONE_RESULT
+{
+    EPIAP_HEADER       Header;
+    UINT32             DurationMs;
+    INT32              AmplitudeDb;
+    UINT32             Mode;
+    UINT32             Gain;
+    EPIAP_SMMU         SmmuBefore;
+    EPIAP_SMMU         SmmuAtMap;
+    EPIAP_SMMU         SmmuMapped;
+    EPIAP_SMMU         SmmuFirstRead;
+    EPIAP_SMMU         SmmuAfter;
+    EPIAP_STEP         Alloc;
+    UINT32             BufferBytes;
+    UINT32             BufferKept;
+    UINT64             BufferPa;
+    UINT64             DspAddress;
+    EPIAP_GLINK        Glink;
+    EPIAP_STEP         FsaSwitch;       /* FsaStatus */
+    EPIAP_STEP         FsaRestore;      /* FsaStatus */
+    EPIAP_STEP         VoteMacro;
+    EPIAP_STEP         VoteDcodec;
+    EPIAP_STEP         TxMclk;
+    EPIAP_STEP         TxNpl;
+    EPIAP_STEP         RxMclk;
+    EPIAP_STEP         RxNpl;
+    EPIAP_STEP         RxPins;
+    EPIAP_STEP         RxClocks;
+    EPIAP_STEP         RxSwrStart;
+    EPIAP_STEP         RxEnumerate;
+    EPIAP_STEP         HphEnable;
+    EPIAP_STEP         RxInterp;
+    EPIAP_STEP         RxPorts;
+    EPIAP_STEP         PortConfig;      /* 0xB030 */
+    EPIAP_STEP         PortStart;
+    EPIAP_STEP         AsmOpen;         /* session 3 */
+    EPIAP_STEP         AsmMap;
+    EPIAP_STEP         AsmFormat;
+    EPIAP_STEP         AdmOpen;
+    EPIAP_STEP         AdmMatrix;
+    EPIAP_STEP         AsmRun;
+    EPIAP_STEP         Stream;
+    EPIAP_STEP         AsmClose;
+    EPIAP_STEP         AsmUnmap;
+    EPIAP_STEP         AdmClose;
+    EPIAP_STEP         PortStop;
+    UINT32             TxSwrDevice;
+    UINT32             RxSwrDevice;
+    UINT32             HandleMacro;
+    UINT32             HandleDcodec;
+    UINT32             MapHandle;
+    UINT32             CoppId;
+    UINT32             PeriodsTotal;
+    UINT32             PeriodsWritten;
+    UINT32             PeriodsDone;
+    UINT32             WriteErrors;
+    UINT32             VotesLeft;
+} EPIAP_HPH_TONE_RESULT;
+
 /* Same layout in the ARM64 driver and the ARM64 program. */
 static_assert(sizeof(EPIAP_HEADER) == 24, "EPIAP_HEADER");
 static_assert(sizeof(EPIAP_STEP) == 16, "EPIAP_STEP");
@@ -555,3 +699,6 @@ static_assert(sizeof(EPIAP_TRACE) == 24, "EPIAP_TRACE");
 static_assert(sizeof(EPIAP_TFA_SNAPSHOT) == 156, "EPIAP_TFA_SNAPSHOT");
 static_assert(sizeof(EPIAP_SMMU) == 76, "EPIAP_SMMU");
 static_assert(sizeof(EPIAP_TONE_INPUT) == 12, "EPIAP_TONE_INPUT");
+static_assert(sizeof(EPIAP_FSA_SNAPSHOT) == 8, "EPIAP_FSA_SNAPSHOT");
+static_assert(sizeof(EPIAP_FSA_SWITCH_INPUT) == 4, "EPIAP_FSA_SWITCH_INPUT");
+static_assert(sizeof(EPIAP_HPH_TONE_INPUT) == 16, "EPIAP_HPH_TONE_INPUT");

@@ -78,7 +78,9 @@
 #define EPI_AFE_PARAM_ID_CLOCK_SET          0x00010290
 
 #define EPI_AFE_PORT_PRIMARY_MI2S_RX        0x1000
+#define EPI_AFE_PORT_RX_CODEC_DMA_RX_0      0xB030
 #define EPI_AFE_PORT_TX_CODEC_DMA_TX_3      0xB037
+#define EPI_AFE_PORT_TX_CODEC_DMA_TX_4      0xB039
 
 // LPASS hardware blocks. Both votes are needed before APPS may touch an LPASS register.
 #define EPI_AFE_HW_BLOCK_MACRO              3       // core domain and register bus
@@ -92,6 +94,8 @@
 #define EPI_AFE_CLK_MCLK_3                  0x302
 #define EPI_AFE_CLK_TX_CORE_MCLK            0x30C
 #define EPI_AFE_CLK_TX_CORE_NPL_MCLK        0x30D
+#define EPI_AFE_CLK_RX_CORE_MCLK            0x30E
+#define EPI_AFE_CLK_RX_CORE_NPL_MCLK        0x30F
 #define EPI_AFE_CLK_ATTR_COUPLE_NO          1
 #define EPI_AFE_CLK_ROOT_DEFAULT            0
 #define EPI_AFE_API_VERSION_CLOCK_SET       1
@@ -122,6 +126,15 @@
 #define EPI_SPACEWAR_MIC_CLK_HZ             19200000
 #define EPI_SPACEWAR_MIC_MASK_MONO          0x0002
 #define EPI_SPACEWAR_MIC_MASK_STEREO        0x0006
+
+// Spacewar USB-C analog headset:
+//   Playback: RX_CDC_DMA_RX_0 (0xB030) -> Bolero RX macro (INT0+INT1) -> SWR RX -> WCD9385 HPHL/HPHR -> FSA4480.
+//   Capture:  FSA4480 -> AMIC2 -> ADC2 (INP2) -> TX_CDC_DMA_TX_4 (0xB039, DEC0) or shared TX_CDC_DMA_TX_3 (0xB037, DEC1).
+#define EPI_SPACEWAR_HPH_PORT               EPI_AFE_PORT_RX_CODEC_DMA_RX_0
+#define EPI_SPACEWAR_HPH_CLK_HZ             22579200
+#define EPI_SPACEWAR_HPH_MASK_STEREO        0x0003
+#define EPI_SPACEWAR_HSMIC_PORT             EPI_AFE_PORT_TX_CODEC_DMA_TX_4
+#define EPI_SPACEWAR_HSMIC_MASK_MONO        0x0001
 
 // Q6ADM
 #define EPI_ADM_CMD_MATRIX_MAP_ROUTINGS_V5  0x00010325

@@ -39,11 +39,11 @@ struct ExtensibleFormat {
     WAVEFORMATEXTENSIBLE Wave;
 };
 
-constexpr ULONG StreamPin(Endpoint endpoint) { return endpoint == Endpoint::Mic ? ULONG(kMicWavePinCapture) : ULONG(kWavePinSink); }
+constexpr ULONG StreamPin(Endpoint endpoint) { return IsCaptureEndpoint(endpoint) ? ULONG(kMicWavePinCapture) : ULONG(kWavePinSink); }
 constexpr bool Supported(Endpoint endpoint, const StreamFormat& format)
 {
-    return endpoint == Endpoint::Mic ? (format.Channels == 1 || format.Channels == 2) && format.Bits == 16
-                                     : format.Channels == kChannels && (format.Bits == 16 || format.Bits == 32);
+    return IsCaptureEndpoint(endpoint) ? (format.Channels == 1 || format.Channels == 2) && format.Bits == 16
+                                       : format.Channels == kChannels && (format.Bits == 16 || format.Bits == 32);
 }
 constexpr DWORD ChannelMask(UINT32 channels) { return channels == 1 ? KSAUDIO_SPEAKER_MONO : KSAUDIO_SPEAKER_STEREO; }
 
@@ -333,7 +333,7 @@ STDMETHODIMP_(NTSTATUS) WaveMiniport::Init(PUNKNOWN, PRESOURCELIST, PPORTWAVERT)
 
 STDMETHODIMP_(NTSTATUS) WaveMiniport::GetDescription(PPCFILTER_DESCRIPTOR* Description)
 {
-    *Description = endpoint_ == Endpoint::Mic ? &g_MicFilter : &g_Filter;
+    *Description = IsCaptureEndpoint(endpoint_) ? &g_MicFilter : &g_Filter;
     return STATUS_SUCCESS;
 }
 
@@ -394,7 +394,7 @@ STDMETHODIMP_(NTSTATUS) WaveMiniport::NewStream(PMINIPORTWAVERTSTREAM* Stream, P
                                                 PKSDATAFORMAT DataFormat)
 {
     *Stream = nullptr;
-    if (Pin != StreamPin(endpoint_) || (Capture != FALSE) != (endpoint_ == Endpoint::Mic)) return STATUS_INVALID_PARAMETER;
+    if (Pin != StreamPin(endpoint_) || (Capture != FALSE) != IsCaptureEndpoint(endpoint_)) return STATUS_INVALID_PARAMETER;
     const StreamFormat format = ParseFormat(endpoint_, DataFormat);
     if (!format.Bits) return STATUS_NO_MATCH;
     if (!adapter_->ClaimStream(endpoint_)) return STATUS_DEVICE_BUSY;
