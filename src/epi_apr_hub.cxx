@@ -125,8 +125,8 @@ NTSTATUS AprHub::Open()
     apr_.SetReadDone(OnReadDone, this);
 
     EPI_GLINK_CLIENT_CONFIG config = {};
-    config.Edge = EPI_GLINK_EDGE_LPASS;
-    config.Channel = EPI_GLINK_CHANNEL_APR;
+    config.Edge = kActiveAudioSocProfile.glinkEdge;
+    config.Channel = kActiveAudioSocProfile.glinkAprChannel;
     config.IntentCount = kHubIntents;
     config.IntentSize = kHubIntentBytes;
     config.Ctx = this;
@@ -200,7 +200,8 @@ NTSTATUS AprHub::Acquire(AprUser* user, UINT8 session, const volatile LONG* abor
     EPI_Q6CORE_VERSION version = {};
     result->Code = EpiCoreQueryVersion(&apr_, &version);
     if (result->Code != EPI_APR_OK) return STATUS_IO_DEVICE_ERROR;
-    return EpiCoreServiceVersion(&version, EPI_APR_SVC_ASM) == 2 && EpiCoreServiceVersion(&version, EPI_APR_SVC_ADM) == 4
+    return EpiCoreServiceVersion(&version, EPI_APR_SVC_ASM) == kActiveAudioSocProfile.cvdExpectedAsmVersion &&
+           EpiCoreServiceVersion(&version, EPI_APR_SVC_ADM) == kActiveAudioSocProfile.cvdExpectedAdmVersion
         ? STATUS_SUCCESS : STATUS_REVISION_MISMATCH;
 }
 

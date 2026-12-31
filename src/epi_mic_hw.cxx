@@ -275,10 +275,10 @@ HwStatus MicHw::PowerOn()
     status = EpiAfeVoteHw(apr, EPI_AFE_HW_BLOCK_DCODEC, &dcodecHandle_);
     dcodecVoted_ = MicMayHaveRun(status);
     if (!Apr(MicStep::VoteDcodec, status)) return HwStatus::PowerFailed;
-    status = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_MCLK, EPI_SPACEWAR_MIC_CLK_HZ);
+    status = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_MCLK, kActiveAudioSocProfile.micClkHz);
     mclkOn_ = MicMayHaveRun(status);
     if (!Apr(MicStep::ClockMclk, status)) return HwStatus::PowerFailed;
-    status = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_NPL_MCLK, EPI_SPACEWAR_MIC_CLK_HZ);
+    status = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_NPL_MCLK, kActiveAudioSocProfile.micClkHz);
     nplOn_ = MicMayHaveRun(status);
     if (!Apr(MicStep::ClockNpl, status)) return HwStatus::PowerFailed;
     InterlockedExchange(&powered_, 1);              // MayTouch() also asks the hub, so a loss just before this counts
@@ -344,10 +344,10 @@ HwStatus MicHw::StartPort(const MicStart& start)
     const bool stereo = start.Channels == 2;
     const EPI_PCM_FORMAT format = {kSampleRate, static_cast<UINT16>(start.Channels), 16};
     EpiQ6Apr* apr = &hub_->Apr();
-    if (!Apr(MicStep::AfeConfig, EpiAfeConfigCodecDma(apr, EPI_SPACEWAR_MIC_PORT, &format,
-                                                      stereo ? EPI_SPACEWAR_MIC_MASK_STEREO : EPI_SPACEWAR_MIC_MASK_MONO)))
+    if (!Apr(MicStep::AfeConfig, EpiAfeConfigCodecDma(apr, kActiveAudioSocProfile.boleroTxDmaPortId, &format,
+                                                      stereo ? kActiveAudioSocProfile.micMaskStereo : kActiveAudioSocProfile.micMaskMono)))
         return HwStatus::PortFailed;
-    const EPI_APR_STATUS started = EpiAfePortStart(apr, EPI_SPACEWAR_MIC_PORT);
+    const EPI_APR_STATUS started = EpiAfePortStart(apr, kActiveAudioSocProfile.boleroTxDmaPortId);
     portStarted_ = MicMayHaveRun(started);
     if (!Apr(MicStep::AfeStart, started)) return HwStatus::PortFailed;
 
@@ -389,10 +389,10 @@ HwStatus MicHw::OpenStream(const MicStart& start, const volatile LONG* abort)
     if (!Apr(MicStep::AsmMap, mapped)) return HwStatus::StreamFailed;
     if (!SmmuStill(MicStep::SmmuMapped)) return HwStatus::MemoryFault;
 
-    EPI_APR_STATUS routed = EpiAdmOpen(apr, EPI_SPACEWAR_MIC_PORT, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_, EPI_ADM_PATH_LIVE_REC);
+    EPI_APR_STATUS routed = EpiAdmOpen(apr, kActiveAudioSocProfile.boleroTxDmaPortId, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_, EPI_ADM_PATH_LIVE_REC);
     // Only after a definite refusal: after a timeout the first device may be open.
     if (routed == EPI_APR_DSP_ERROR)
-        routed = EpiAdmOpenV8(apr, EPI_SPACEWAR_MIC_PORT, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_, EPI_ADM_PATH_LIVE_REC);
+        routed = EpiAdmOpenV8(apr, kActiveAudioSocProfile.boleroTxDmaPortId, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_, EPI_ADM_PATH_LIVE_REC);
     if (!Apr(MicStep::AdmOpen, routed)) return HwStatus::StreamFailed;
     if (!Apr(MicStep::AdmMatrix, EpiAdmMatrixMap(apr, kMicSession, &copp_, 1, EPI_ADM_MATRIX_ID_AUDIO_TX))) return HwStatus::StreamFailed;
 
@@ -454,7 +454,7 @@ void MicHw::CloseStream()
     }
     if (copp_ != EPI_ADM_INVALID_COPP_ID) {
         EPI_APR_HDR packet;
-        (void)Command(&packet, EpiAdmBuildClose(&packet, sizeof(packet), EPI_SPACEWAR_MIC_PORT, copp_));
+        (void)Command(&packet, EpiAdmBuildClose(&packet, sizeof(packet), kActiveAudioSocProfile.boleroTxDmaPortId, copp_));
     }
     // mapSent_ stays set while the ADSP may still write into the buffer: see FreeRing().
     if (mapSent_ && mapHandle_ && closed && unmapped) mapSent_ = false;
@@ -467,7 +467,7 @@ void MicHw::StopPort()
 {
     if (portStarted_) {
         EPI_PKT_AFE_PORT packet;
-        (void)Command(&packet, EpiAfeBuildPortCmd(&packet, sizeof(packet), EPI_SPACEWAR_MIC_PORT, EPI_AFE_PORT_CMD_DEVICE_STOP));
+        (void)Command(&packet, EpiAfeBuildPortCmd(&packet, sizeof(packet), kActiveAudioSocProfile.boleroTxDmaPortId, EPI_AFE_PORT_CMD_DEVICE_STOP));
     }
     portStarted_ = false;
 }

@@ -11,27 +11,19 @@
 // The caller must own these pins: do not also list them in an ACPI _CRS, since
 // the GPIO class driver then changes them on its own.
 #pragma once
-#if defined(_KERNEL_MODE)
-// The kernel CRT has no <stdint.h>, and the compiler's one clashes with it.
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef int int32_t;
-typedef unsigned int uint32_t;
-#else
-#include <stdint.h>
-#endif
+#include "audio_soc_profile.hxx"
 
 namespace epi {
 namespace audio {
 
 // Pin registers start 0x100000 above the 0x0F000000 block. This is also the
 // base of the \_SB.GIO0 memory window.
-constexpr uint32_t kTlmmPhysBase = 0x0F100000;
-constexpr uint32_t kTlmmPinStride = 0x1000;
+constexpr uint32_t kTlmmPhysBase = kActiveAudioSocProfile.tlmmPhysBase;
+constexpr uint32_t kTlmmPinStride = kActiveAudioSocProfile.tlmmPinStride;
 
 constexpr uint32_t kTlmmFuncGpio = 0;
-constexpr uint32_t kTlmmFuncMi2s = 1; // pri_mi2s, mi2s0_* on GPIO96..100
-constexpr uint32_t kTlmmFuncQup02 = 1; // GPIO8, GPIO9
+constexpr uint32_t kTlmmFuncMi2s = kActiveAudioSocProfile.mi2sFunc; // pri_mi2s, mi2s0_* on GPIO96..100
+constexpr uint32_t kTlmmFuncQup02 = kActiveAudioSocProfile.tfaI2cFunc; // GPIO8, GPIO9
 
 constexpr uint32_t kTlmmCtlManaged = 0x3FF; // pull, function, drive, output enable
 constexpr uint32_t kTlmmIoOut = 1u << 1;
@@ -48,11 +40,11 @@ constexpr uint32_t TlmmCtl(uint32_t func, TlmmPull pull, uint32_t driveMa, bool 
 }
 
 constexpr uint32_t kPinMi2sMclk = 96; // Not connected to the amplifiers; never touched here.
-constexpr uint32_t kPinMi2sSck = 97;
-constexpr uint32_t kPinMi2sSd0 = 98;  // Amplifiers -> SoC (current sense)
-constexpr uint32_t kPinMi2sSd1 = 99;  // SoC -> amplifiers (playback)
-constexpr uint32_t kPinMi2sWs = 100;
-constexpr uint32_t kPinTfaReset = 101;
+constexpr uint32_t kPinMi2sSck = kActiveAudioSocProfile.mi2sPinSck;
+constexpr uint32_t kPinMi2sSd0 = kActiveAudioSocProfile.mi2sPinSd0;  // Amplifiers -> SoC (current sense)
+constexpr uint32_t kPinMi2sSd1 = kActiveAudioSocProfile.mi2sPinSd1;  // SoC -> amplifiers (playback)
+constexpr uint32_t kPinMi2sWs = kActiveAudioSocProfile.mi2sPinWs;
+constexpr uint32_t kPinTfaReset = kActiveAudioSocProfile.tfaResetGpio;
 
 constexpr uint32_t kMi2sActiveCtl = TlmmCtl(kTlmmFuncMi2s, TlmmPull::None, 8, true);
 constexpr uint32_t kMi2sSleepCtl = TlmmCtl(kTlmmFuncGpio, TlmmPull::Down, 2, false);

@@ -177,7 +177,7 @@ HwStatus SpeakerHw::StartPort()
     afeConfigured_ = true;
     if (!Apr(HwStep::AfeConfig, EpiAfeConfigSpacewarSpeaker(&hub_->Apr()))) return HwStatus::PortFailed;
     portStarted_ = true;
-    if (!Apr(HwStep::AfeStart, EpiAfePortStart(&hub_->Apr(), EPI_SPACEWAR_SPK_PORT))) return HwStatus::PortFailed;
+    if (!Apr(HwStep::AfeStart, EpiAfePortStart(&hub_->Apr(), kActiveAudioSocProfile.spkMi2sPortId))) return HwStatus::PortFailed;
     delay_.SleepMs(kClockSettleMs);
     return HwStatus::Ok;
 }
@@ -241,7 +241,11 @@ bool SpeakerHw::SmmuStill(HwStep step)
 
 HwStatus SpeakerHw::OpenStream(const volatile LONG* abort)
 {
-    static const EPI_PCM_FORMAT format = EPI_SPACEWAR_SPK_FORMAT;   // the same S32_LE from the buffer to the port
+    const EPI_PCM_FORMAT format = {
+        kActiveAudioSocProfile.spkSampleRate,
+        kActiveAudioSocProfile.spkChannels,
+        kActiveAudioSocProfile.spkBitsPerSample,
+    };   // the same S32_LE from the buffer to the port
     if (Load(abort)) return HwStatus::Aborted;
     const EPI_APR_STATUS opened = EpiAsmOpenWrite(&hub_->Apr(), kSession, kStream, format.BitsPerSample, TRUE);
     asmOpened_ = MayHaveRun(opened);
@@ -257,10 +261,10 @@ HwStatus SpeakerHw::OpenStream(const volatile LONG* abort)
     if (!SmmuStill(HwStep::SmmuMapped)) return HwStatus::MemoryFault;
 
     if (!Apr(HwStep::AsmFormat, EpiAsmSetPcmFormat(&hub_->Apr(), kSession, kStream, &format, TRUE))) return HwStatus::StreamFailed;
-    EPI_APR_STATUS routed = EpiAdmOpen(&hub_->Apr(), EPI_SPACEWAR_SPK_PORT, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_);
+    EPI_APR_STATUS routed = EpiAdmOpen(&hub_->Apr(), kActiveAudioSocProfile.spkMi2sPortId, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_);
     // Only after a definite refusal: after a timeout the first device may be open.
     if (routed == EPI_APR_DSP_ERROR)
-        routed = EpiAdmOpenV8(&hub_->Apr(), EPI_SPACEWAR_SPK_PORT, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_);
+        routed = EpiAdmOpenV8(&hub_->Apr(), kActiveAudioSocProfile.spkMi2sPortId, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_);
     if (!Apr(HwStep::AdmOpen, routed)) return HwStatus::StreamFailed;
     if (!Apr(HwStep::AdmMatrix, EpiAdmMatrixMap(&hub_->Apr(), kSession, &copp_, 1))) return HwStatus::StreamFailed;
     if (!Apr(HwStep::AsmRun, EpiAsmRun(&hub_->Apr(), kSession, kStream))) return HwStatus::StreamFailed;
@@ -354,7 +358,7 @@ void SpeakerHw::CloseStream()
     }
     if (copp_ != EPI_ADM_INVALID_COPP_ID) {
         EPI_APR_HDR packet;
-        (void)Command(&packet, EpiAdmBuildClose(&packet, sizeof(packet), EPI_SPACEWAR_SPK_PORT, copp_));
+        (void)Command(&packet, EpiAdmBuildClose(&packet, sizeof(packet), kActiveAudioSocProfile.spkMi2sPortId, copp_));
     }
     // mapSent_ stays set while the ADSP may still use the buffer: see FreeRing().
     if (mapSent_ && mapHandle_ && closed && unmapped) mapSent_ = false;
@@ -367,11 +371,11 @@ void SpeakerHw::StopPort()
 {
     if (portStarted_) {
         EPI_PKT_AFE_PORT packet;
-        (void)Command(&packet, EpiAfeBuildPortCmd(&packet, sizeof(packet), EPI_SPACEWAR_SPK_PORT, EPI_AFE_PORT_CMD_DEVICE_STOP));
+        (void)Command(&packet, EpiAfeBuildPortCmd(&packet, sizeof(packet), kActiveAudioSocProfile.spkMi2sPortId, EPI_AFE_PORT_CMD_DEVICE_STOP));
     }
     if (afeConfigured_) {
         EPI_PKT_AFE_CLOCK_SET packet;
-        (void)Command(&packet, EpiAfeBuildClockSet(&packet, sizeof(packet), EPI_AFE_CLK_PRI_MI2S_IBIT, 0));
+        (void)Command(&packet, EpiAfeBuildClockSet(&packet, sizeof(packet), kActiveAudioSocProfile.spkMi2sClkId, 0));
     }
     portStarted_ = false;
     afeConfigured_ = false;

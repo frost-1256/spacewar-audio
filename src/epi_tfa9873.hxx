@@ -6,15 +6,7 @@
 // Freestanding C++17: no exceptions, RTTI, heap or STL. All calls must be made
 // at PASSIVE_LEVEL by one owner at a time; the module does no locking.
 #pragma once
-#if defined(_KERNEL_MODE)
-// The kernel CRT has no <stdint.h>, and the compiler's one clashes with it.
-typedef unsigned char uint8_t;
-typedef unsigned short uint16_t;
-typedef int int32_t;
-typedef unsigned int uint32_t;
-#else
-#include <stdint.h>
-#endif
+#include "audio_soc_profile.hxx"
 
 namespace epi {
 namespace audio {
@@ -131,10 +123,10 @@ constexpr TfaBf ExtTempSelect = 0xB190;   // TROS
 constexpr TfaBf PllLutSelect = 0xF910;
 } // namespace tfabf
 
-constexpr uint8_t kTfaAddrTop = 0x34;     // 'P', slot 0 (left), earpiece speaker
-constexpr uint8_t kTfaAddrBottom = 0x35;  // 'S', slot 1 (right), bottom speaker
+constexpr uint8_t kTfaAddrTop = kActiveAudioSocProfile.tfaAddrTop;     // 'P', slot 0 (left), earpiece speaker
+constexpr uint8_t kTfaAddrBottom = kActiveAudioSocProfile.tfaAddrBottom;  // 'S', slot 1 (right), bottom speaker
 constexpr uint8_t kTfaRegRevision = 0x03;
-constexpr uint16_t kTfaRevision9873B0 = 0x0B73;
+constexpr uint16_t kTfaRevision9873B0 = kActiveAudioSocProfile.tfaExpectedRevision;
 
 constexpr uint32_t kTfaResetHoldMs = 10;
 constexpr uint32_t kTfaResetSettleMs = 10;

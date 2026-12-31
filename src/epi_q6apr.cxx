@@ -738,11 +738,12 @@ EPI_APR_STATUS EpiAfeConfigI2s(EpiQ6Apr* Apr, UINT16 PortId, const EPI_PCM_FORMA
 
 EPI_APR_STATUS EpiAfeConfigSpacewarSpeaker(EpiQ6Apr* Apr)
 {
-    static const EPI_PCM_FORMAT fmt = EPI_SPACEWAR_SPK_FORMAT;
-    EPI_APR_STATUS st = EpiAfeSetClock(Apr, EPI_AFE_CLK_PRI_MI2S_IBIT, EPI_SPACEWAR_SPK_BCLK_HZ);
+    const auto& soc = epi::audio::kActiveAudioSocProfile;
+    const EPI_PCM_FORMAT fmt = { soc.spkSampleRate, soc.spkChannels, soc.spkBitsPerSample };
+    EPI_APR_STATUS st = EpiAfeSetClock(Apr, soc.spkMi2sClkId, soc.spkMi2sBclkHz);
     if (st != EPI_APR_OK) return st;
-    st = EpiAfeConfigI2s(Apr, EPI_SPACEWAR_SPK_PORT, &fmt, EPI_SPACEWAR_SPK_SD_LINE, EPI_SPACEWAR_SPK_WS_SRC);
-    if (st != EPI_APR_OK) (void)EpiAfeSetClock(Apr, EPI_AFE_CLK_PRI_MI2S_IBIT, 0);
+    st = EpiAfeConfigI2s(Apr, soc.spkMi2sPortId, &fmt, soc.spkMi2sSdLine, soc.spkMi2sWsSrc);
+    if (st != EPI_APR_OK) (void)EpiAfeSetClock(Apr, soc.spkMi2sClkId, 0);
     return st;
 }
 

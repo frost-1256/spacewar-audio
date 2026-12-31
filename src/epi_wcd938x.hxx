@@ -18,13 +18,13 @@
 namespace epi {
 namespace audio {
 
-constexpr uint32_t kWcdTxIdLow = 0x01170223;        // SoundWire enumeration words of the TX slave
-constexpr uint32_t kWcdTxIdHigh = 0x000D;
+constexpr uint32_t kWcdTxIdLow = kActiveAudioSocProfile.wcdTxSwrIdLow;        // SoundWire enumeration words of the TX slave
+constexpr uint32_t kWcdTxIdHigh = kActiveAudioSocProfile.wcdTxSwrIdHigh;
 constexpr uint32_t kWcdChipId = 0x010D;             // the family; the variant is in EFUSE_REG_0
 constexpr uint32_t kWcdVariant9380 = 0;
 constexpr uint32_t kWcdVariant9385 = 5;
 
-constexpr uint32_t kPinWcdReset = 83;               // low: reset. The TFA9873 reset is the other way round
+constexpr uint32_t kPinWcdReset = kActiveAudioSocProfile.wcdResetGpio;        // low: reset. The TFA9873 reset is the other way round
 constexpr uint32_t kWcdResetCtl = TlmmCtl(kTlmmFuncGpio, TlmmPull::None, 16, true);
 constexpr uint32_t kWcdEnumerationMs = 10;
 static_assert(kWcdResetCtl == 0x3C0, "codec reset pin setup");
@@ -82,11 +82,17 @@ struct WcdMic {
     uint8_t SwrMic;         // input of the TX macro
     uint16_t BiasReg;
 };
-constexpr uint32_t kWcdMicCount = 3;
+constexpr uint32_t kWcdMicCount = kActiveAudioSocProfile.amicMapCount;
 constexpr WcdMic kWcdMics[kWcdMicCount] = {
-    {1, 0, 0x1, 0, 0x3022},
-    {3, 0, 0x2, 1, 0x3025},
-    {5, 1, 0x2, 5, 0x3026},
+    {kActiveAudioSocProfile.amicMap[0].amic, kActiveAudioSocProfile.amicMap[0].port,
+     kActiveAudioSocProfile.amicMap[0].channelMask, kActiveAudioSocProfile.amicMap[0].swrMic,
+     kActiveAudioSocProfile.amicMap[0].biasReg},
+    {kActiveAudioSocProfile.amicMap[1].amic, kActiveAudioSocProfile.amicMap[1].port,
+     kActiveAudioSocProfile.amicMap[1].channelMask, kActiveAudioSocProfile.amicMap[1].swrMic,
+     kActiveAudioSocProfile.amicMap[1].biasReg},
+    {kActiveAudioSocProfile.amicMap[2].amic, kActiveAudioSocProfile.amicMap[2].port,
+     kActiveAudioSocProfile.amicMap[2].channelMask, kActiveAudioSocProfile.amicMap[2].swrMic,
+     kActiveAudioSocProfile.amicMap[2].biasReg},
 };
 // 0 for a number that is not one of the microphones.
 constexpr uint32_t WcdMicBit(uint32_t amic)

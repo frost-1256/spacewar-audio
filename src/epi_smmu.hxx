@@ -10,18 +10,19 @@
 // Needs the kernel primitives MmMapIoSpaceEx, MmUnmapIoSpace and READ_REGISTER_ULONG.
 // PASSIVE_LEVEL.
 #pragma once
+#include "audio_soc_profile.hxx"
 
 namespace epi {
 namespace audio {
 
-constexpr UINT32 kSmmuBase = 0x15000000;
-constexpr UINT32 kSmmuCb22 = 0x15096000;
+constexpr UINT32 kSmmuBase = kActiveAudioSocProfile.smmuBase;
+constexpr UINT32 kSmmuCb22 = kActiveAudioSocProfile.smmuCb22Base;
 constexpr UINT32 kSmmuPage = 0x1000;
-constexpr UINT32 kAudioSid = 0x1801;
-constexpr UINT32 kAudioSmr = 23;
-constexpr UINT32 kAudioBank = 22;
+constexpr UINT32 kAudioSid = kActiveAudioSocProfile.smmuAudioSid;
+constexpr UINT32 kAudioSmr = kActiveAudioSocProfile.smmuAudioSmr;
+constexpr UINT32 kAudioBank = kActiveAudioSocProfile.smmuAudioBank;
 constexpr UINT32 kSmmuFsrFaults = 0x1FE;
-constexpr UINT64 kDspSidBit = 1ull << 32;   // SID 0x1801 & 0xF, in bits 32..35 of an ADSP address
+constexpr UINT64 kDspSidBit = kActiveAudioSocProfile.smmuDspPaHighBit;   // SID 0x1801 & 0xF, in bits 32..35 of an ADSP address
 
 // Reasons not to map anything.
 enum SmmuBlocker : UINT32 {

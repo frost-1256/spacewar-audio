@@ -20,10 +20,10 @@ public:
     void DelayMs(uint32_t ms) override { legacy_.DelayMs(ms); }
     void SetResetGpio(bool high) override { legacy_.SetResetGpio(high); }
     bool ReadReg16(uint8_t addr, uint8_t reg, uint16_t* value) override {
-        if (!value || (addr != 0x34 && addr != 0x35)) return false;
+        if (!value || (addr != kActiveAudioSocProfile.tfaAddrTop && addr != kActiveAudioSocProfile.tfaAddrBottom)) return false;
         if (client.Legacy()) return legacy_.ReadReg16(addr, reg, value);
         EPII2C_TRANSFER x = {};
-        x.bus_id = 1;
+        x.bus_id = kActiveAudioSocProfile.tfaEpiI2cBusId;
         x.addr7 = addr;
         x.write_len = 1;
         x.read_len = 2;
@@ -33,10 +33,10 @@ public:
         return true;
     }
     bool WriteReg16(uint8_t addr, uint8_t reg, uint16_t value) override {
-        if (addr != 0x34 && addr != 0x35) return false;
+        if (addr != kActiveAudioSocProfile.tfaAddrTop && addr != kActiveAudioSocProfile.tfaAddrBottom) return false;
         if (client.Legacy()) return legacy_.WriteReg16(addr, reg, value);
         EPII2C_TRANSFER x = {};
-        x.bus_id = 1;
+        x.bus_id = kActiveAudioSocProfile.tfaEpiI2cBusId;
         x.addr7 = addr;
         x.write_len = 3;
         x.write_buf[0] = reg;

@@ -234,16 +234,16 @@ HwStatus HeadphonesHw::PowerOn()
     status = EpiAfeVoteHw(apr, EPI_AFE_HW_BLOCK_DCODEC, &dcodecHandle_);
     dcodecVoted_ = HsMayHaveRun(status);
     if (!Apr(HeadsetStep::VoteDcodec, status)) return HwStatus::PowerFailed;
-    status = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_MCLK, EPI_SPACEWAR_MIC_CLK_HZ);
+    status = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_MCLK, kActiveAudioSocProfile.micClkHz);
     txMclkOn_ = HsMayHaveRun(status);
     if (!Apr(HeadsetStep::ClockTxMclk, status)) return HwStatus::PowerFailed;
-    status = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_NPL_MCLK, EPI_SPACEWAR_MIC_CLK_HZ);
+    status = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_NPL_MCLK, kActiveAudioSocProfile.micClkHz);
     txNplOn_ = HsMayHaveRun(status);
     if (!Apr(HeadsetStep::ClockTxNpl, status)) return HwStatus::PowerFailed;
-    status = EpiAfeSetClock(apr, EPI_AFE_CLK_RX_CORE_MCLK, EPI_SPACEWAR_HPH_CLK_HZ);
+    status = EpiAfeSetClock(apr, EPI_AFE_CLK_RX_CORE_MCLK, kActiveAudioSocProfile.hphClkHz);
     rxMclkOn_ = HsMayHaveRun(status);
     if (!Apr(HeadsetStep::ClockRxMclk, status)) return HwStatus::PowerFailed;
-    status = EpiAfeSetClock(apr, EPI_AFE_CLK_RX_CORE_NPL_MCLK, EPI_SPACEWAR_HPH_CLK_HZ);
+    status = EpiAfeSetClock(apr, EPI_AFE_CLK_RX_CORE_NPL_MCLK, kActiveAudioSocProfile.hphClkHz);
     rxNplOn_ = HsMayHaveRun(status);
     if (!Apr(HeadsetStep::ClockRxNpl, status)) return HwStatus::PowerFailed;
     InterlockedExchange(&powered_, 1);
@@ -337,9 +337,9 @@ HwStatus HeadphonesHw::StartCodecAndPort()
 
     const EPI_PCM_FORMAT format = {kSampleRate, kChannels, 16};
     EpiQ6Apr* apr = &hub_->Apr();
-    if (!Apr(HeadsetStep::AfeConfig, EpiAfeConfigCodecDma(apr, EPI_SPACEWAR_HPH_PORT, &format, EPI_SPACEWAR_HPH_MASK_STEREO)))
+    if (!Apr(HeadsetStep::AfeConfig, EpiAfeConfigCodecDma(apr, kActiveAudioSocProfile.hphRxDmaPortId, &format, kActiveAudioSocProfile.hphMaskStereo)))
         return HwStatus::PortFailed;
-    const EPI_APR_STATUS started = EpiAfePortStart(apr, EPI_SPACEWAR_HPH_PORT);
+    const EPI_APR_STATUS started = EpiAfePortStart(apr, kActiveAudioSocProfile.hphRxDmaPortId);
     portStarted_ = HsMayHaveRun(started);
     if (!Apr(HeadsetStep::AfeStart, started)) return HwStatus::PortFailed;
 
@@ -370,9 +370,9 @@ HwStatus HeadphonesHw::OpenStream(const volatile LONG* abort)
 
     if (!Apr(HeadsetStep::AsmFormat, EpiAsmSetPcmFormat(apr, kHeadphonesSession, kHphStream, &format, TRUE)))
         return HwStatus::StreamFailed;
-    EPI_APR_STATUS routed = EpiAdmOpen(apr, EPI_SPACEWAR_HPH_PORT, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_);
+    EPI_APR_STATUS routed = EpiAdmOpen(apr, kActiveAudioSocProfile.hphRxDmaPortId, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_);
     if (routed == EPI_APR_DSP_ERROR)
-        routed = EpiAdmOpenV8(apr, EPI_SPACEWAR_HPH_PORT, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_);
+        routed = EpiAdmOpenV8(apr, kActiveAudioSocProfile.hphRxDmaPortId, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_);
     if (!Apr(HeadsetStep::AdmOpen, routed)) return HwStatus::StreamFailed;
     if (!Apr(HeadsetStep::AdmMatrix, EpiAdmMatrixMap(apr, kHeadphonesSession, &copp_, 1))) return HwStatus::StreamFailed;
     if (!Apr(HeadsetStep::AsmRun, EpiAsmRun(apr, kHeadphonesSession, kHphStream))) return HwStatus::StreamFailed;
@@ -438,7 +438,7 @@ void HeadphonesHw::CloseStream()
     }
     if (copp_ != EPI_ADM_INVALID_COPP_ID) {
         EPI_APR_HDR packet;
-        (void)Command(&packet, EpiAdmBuildClose(&packet, sizeof(packet), EPI_SPACEWAR_HPH_PORT, copp_));
+        (void)Command(&packet, EpiAdmBuildClose(&packet, sizeof(packet), kActiveAudioSocProfile.hphRxDmaPortId, copp_));
     }
     if (mapSent_ && mapHandle_ && closed && unmapped) mapSent_ = false;
     asmOpened_ = false;
@@ -450,7 +450,7 @@ void HeadphonesHw::StopPort()
 {
     if (portStarted_) {
         EPI_PKT_AFE_PORT packet;
-        (void)Command(&packet, EpiAfeBuildPortCmd(&packet, sizeof(packet), EPI_SPACEWAR_HPH_PORT, EPI_AFE_PORT_CMD_DEVICE_STOP));
+        (void)Command(&packet, EpiAfeBuildPortCmd(&packet, sizeof(packet), kActiveAudioSocProfile.hphRxDmaPortId, EPI_AFE_PORT_CMD_DEVICE_STOP));
     }
     portStarted_ = false;
 }
@@ -625,10 +625,10 @@ HwStatus HeadsetMicHw::DoStart(const MicStart& start, const volatile LONG* abort
     st = EpiAfeVoteHw(apr, EPI_AFE_HW_BLOCK_DCODEC, &dcodecHandle_);
     dcodecVoted_ = HsMayHaveRun(st);
     if (st != EPI_APR_OK) return HwStatus::PowerFailed;
-    st = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_MCLK, EPI_SPACEWAR_MIC_CLK_HZ);
+    st = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_MCLK, kActiveAudioSocProfile.micClkHz);
     mclkOn_ = HsMayHaveRun(st);
     if (st != EPI_APR_OK) return HwStatus::PowerFailed;
-    st = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_NPL_MCLK, EPI_SPACEWAR_MIC_CLK_HZ);
+    st = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_NPL_MCLK, kActiveAudioSocProfile.micClkHz);
     nplOn_ = HsMayHaveRun(st);
     if (st != EPI_APR_OK) return HwStatus::PowerFailed;
     InterlockedExchange(&powered_, 1);
@@ -655,9 +655,9 @@ HwStatus HeadsetMicHw::DoStart(const MicStart& start, const volatile LONG* abort
 
     // Route AMIC2 -> ADC2 -> DP1 ch2 -> SWR_MIC1 -> DEC1 -> TX_CDC_DMA_TX_3 (0xB037, mask 0x0002).
     const EPI_PCM_FORMAT format = {kSampleRate, 1, 16};
-    if (EpiAfeConfigCodecDma(apr, EPI_SPACEWAR_MIC_PORT, &format, EPI_SPACEWAR_MIC_MASK_MONO) != EPI_APR_OK)
+    if (EpiAfeConfigCodecDma(apr, kActiveAudioSocProfile.boleroTxDmaPortId, &format, kActiveAudioSocProfile.micMaskMono) != EPI_APR_OK)
         return HwStatus::PortFailed;
-    st = EpiAfePortStart(apr, EPI_SPACEWAR_MIC_PORT);
+    st = EpiAfePortStart(apr, kActiveAudioSocProfile.boleroTxDmaPortId);
     portStarted_ = HsMayHaveRun(st);
     if (st != EPI_APR_OK) return HwStatus::PortFailed;
 
@@ -677,9 +677,9 @@ HwStatus HeadsetMicHw::DoStart(const MicStart& start, const volatile LONG* abort
     st = EpiAsmMapRegions(apr, &region, 1, &mapHandle_);
     mapSent_ = everMapped_ = HsMayHaveRun(st);
     if (st != EPI_APR_OK) return HwStatus::StreamFailed;
-    st = EpiAdmOpen(apr, EPI_SPACEWAR_MIC_PORT, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_, EPI_ADM_PATH_LIVE_REC);
+    st = EpiAdmOpen(apr, kActiveAudioSocProfile.boleroTxDmaPortId, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_, EPI_ADM_PATH_LIVE_REC);
     if (st == EPI_APR_DSP_ERROR)
-        st = EpiAdmOpenV8(apr, EPI_SPACEWAR_MIC_PORT, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_, EPI_ADM_PATH_LIVE_REC);
+        st = EpiAdmOpenV8(apr, kActiveAudioSocProfile.boleroTxDmaPortId, &format, EPI_ADM_TOPOLOGY_NULL_COPP, &copp_, EPI_ADM_PATH_LIVE_REC);
     if (st != EPI_APR_OK || EpiAdmMatrixMap(apr, kHsMicSession, &copp_, 1, EPI_ADM_MATRIX_ID_AUDIO_TX) != EPI_APR_OK)
         return HwStatus::StreamFailed;
 
@@ -747,7 +747,7 @@ void HeadsetMicHw::CloseStream()
     }
     if (copp_ != EPI_ADM_INVALID_COPP_ID) {
         EPI_APR_HDR packet;
-        (void)Command(&packet, EpiAdmBuildClose(&packet, sizeof(packet), EPI_SPACEWAR_MIC_PORT, copp_));
+        (void)Command(&packet, EpiAdmBuildClose(&packet, sizeof(packet), kActiveAudioSocProfile.boleroTxDmaPortId, copp_));
     }
     if (mapSent_ && mapHandle_ && closed && unmapped) mapSent_ = false;
     asmOpened_ = false;
@@ -759,7 +759,7 @@ void HeadsetMicHw::StopPort()
 {
     if (portStarted_) {
         EPI_PKT_AFE_PORT packet;
-        (void)Command(&packet, EpiAfeBuildPortCmd(&packet, sizeof(packet), EPI_SPACEWAR_MIC_PORT, EPI_AFE_PORT_CMD_DEVICE_STOP));
+        (void)Command(&packet, EpiAfeBuildPortCmd(&packet, sizeof(packet), kActiveAudioSocProfile.boleroTxDmaPortId, EPI_AFE_PORT_CMD_DEVICE_STOP));
     }
     portStarted_ = false;
 }

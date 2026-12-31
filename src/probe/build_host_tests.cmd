@@ -19,7 +19,7 @@ if not defined TFA_CNT set "TFA_CNT=%ROOT%\..\stock-rom\vx\firmware\tfa98xx.cnt"
 if not exist "%TFA_CNT%" set "TFA_CNT="
 set "TESTS=%~1"
 set "PART=%~2"
-if not defined TESTS set "TESTS=epii2c_tfa_test q6apr_test tfa9873_test tlmm_i2c_test probe_flow_test wavert_engine_test portcls_glue_test protect_test mic_probe_test duplex_capture_test headset_test voice_test"
+if not defined TESTS set "TESTS=epii2c_tfa_test q6apr_test tfa9873_test tlmm_i2c_test probe_flow_test wavert_engine_test portcls_glue_test protect_test mic_probe_test duplex_capture_test headset_test voice_test soc_profile_test"
 for %%T in (%TESTS%) do call :run %%T || exit /b 1
 echo HOST_TESTS_OK: %TESTS%
 exit /b 0

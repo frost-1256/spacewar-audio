@@ -18,16 +18,16 @@
 namespace epi {
 namespace audio {
 
-constexpr uint32_t kLpassVaBase = 0x03370000;       // VA macro: version, frame-sync generator
-constexpr uint32_t kLpassRxBase = 0x03200000;       // Bolero RX macro (headphones)
-constexpr uint32_t kLpassTxBase = 0x03220000;       // Bolero TX macro
-constexpr uint32_t kLpassSwrTxBase = 0x03230000;    // SoundWire TX master
-constexpr uint32_t kLpassSwrRxBase = 0x03210000;    // SoundWire RX master (headphones)
-constexpr uint32_t kLpassPinBase = 0x033C0000;      // LPI TLMM, 0x1000 per pin
-constexpr uint32_t kLpassSlew = 0x0355A000;         // slew rate of all LPI pins
-constexpr uint32_t kLpassSwrRxGate = 0x032A90A0;    // hardware clock gating of the RX master
-constexpr uint32_t kLpassSwrTxGate = 0x032A90A8;    // hardware clock gating of the TX master
-constexpr uint32_t kLpassRxMclkMux = 0x033240D8;    // qcom,rx_mclk_mode_muxsel (read-only Stage 0)
+constexpr uint32_t kLpassVaBase = kActiveAudioSocProfile.lpassVaBase;       // VA macro: version, frame-sync generator
+constexpr uint32_t kLpassRxBase = kActiveAudioSocProfile.lpassRxBase;       // Bolero RX macro (headphones)
+constexpr uint32_t kLpassTxBase = kActiveAudioSocProfile.lpassTxBase;       // Bolero TX macro
+constexpr uint32_t kLpassSwrTxBase = kActiveAudioSocProfile.lpassSwrTxBase; // SoundWire TX master
+constexpr uint32_t kLpassSwrRxBase = kActiveAudioSocProfile.lpassSwrRxBase; // SoundWire RX master (headphones)
+constexpr uint32_t kLpassPinBase = kActiveAudioSocProfile.lpassPinBase;     // LPI TLMM, 0x1000 per pin
+constexpr uint32_t kLpassSlew = kActiveAudioSocProfile.lpassSlewAddr;       // slew rate of all LPI pins
+constexpr uint32_t kLpassSwrRxGate = kActiveAudioSocProfile.lpassSwrRxGateAddr; // hardware clock gating of the RX master
+constexpr uint32_t kLpassSwrTxGate = kActiveAudioSocProfile.lpassSwrTxGateAddr; // hardware clock gating of the TX master
+constexpr uint32_t kLpassRxMclkMux = kActiveAudioSocProfile.lpassRxMclkMuxAddr; // qcom,rx_mclk_mode_muxsel (read-only Stage 0)
 
 enum class LpassStatus : int32_t {
     Ok = 0,

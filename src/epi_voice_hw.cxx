@@ -10,8 +10,8 @@ namespace {
 
 constexpr UINT32 kVoiceClockSettleMs = 20;
 constexpr UINT32 kVoiceTeardownMs = 1000;
-constexpr UINT32 kVoiceAmicLeft = 3;
-constexpr UINT32 kVoiceAmicRight = 5;
+constexpr UINT32 kVoiceAmicLeft = kActiveAudioSocProfile.voiceAmicLeft;
+constexpr UINT32 kVoiceAmicRight = kActiveAudioSocProfile.voiceAmicRight;
 
 UINT64 VoiceNowUs()
 {
@@ -186,7 +186,7 @@ NTSTATUS VoiceController::Probe(UINT32 sessionId, EPIAUDIO_VOICE_PROBE_RESULT* o
         UINT32 dsp = 0;
         EPI_APR_STATUS st = EPI_APR_DSP_ERROR;
         if (useV3) {
-            st = EpiVoiceCreateCvpSession(apr, sessionId, EPI_SPACEWAR_MIC_PORT, EPI_SPACEWAR_SPK_PORT,
+            st = EpiVoiceCreateCvpSession(apr, sessionId, kActiveAudioSocProfile.voiceTxPortId, kActiveAudioSocProfile.voiceRxPortId,
                                           TRUE, &cvp, &dsp);
             FillStep(&out->CvpCreateV3, EPI_VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V3, static_cast<INT32>(st), dsp);
             if (st == EPI_APR_OK) out->UsedCvpV3 = 1;
@@ -194,7 +194,7 @@ NTSTATUS VoiceController::Probe(UINT32 sessionId, EPIAUDIO_VOICE_PROBE_RESULT* o
         // Fallback to V2 only on definite refusal or when CVD version <= 2.1.
         if (!useV3 || st == EPI_APR_DSP_ERROR) {
             dsp = 0;
-            st = EpiVoiceCreateCvpSession(apr, sessionId, EPI_SPACEWAR_MIC_PORT, EPI_SPACEWAR_SPK_PORT,
+            st = EpiVoiceCreateCvpSession(apr, sessionId, kActiveAudioSocProfile.voiceTxPortId, kActiveAudioSocProfile.voiceRxPortId,
                                           FALSE, &cvp, &dsp);
             FillStep(&out->CvpCreateV2, EPI_VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V2, static_cast<INT32>(st), dsp);
             if (st == EPI_APR_OK) out->UsedCvpV3 = 0;
@@ -249,17 +249,17 @@ struct ResolvedCvpParams {
 ResolvedCvpParams ResolveCvpParams(const EPIAUDIO_VOICE_START_INPUT& in)
 {
     ResolvedCvpParams p = {};
-    p.TxTopologyId = in.TxTopologyId ? in.TxTopologyId : EPI_VSS_IVOCPROC_TOPOLOGY_ID_NONE;
-    p.RxTopologyId = in.RxTopologyId ? in.RxTopologyId : EPI_VSS_IVOCPROC_TOPOLOGY_ID_NONE;
-    p.ProfileId = in.ProfileId ? in.ProfileId : EPI_VSS_NETWORK_ID_DEFAULT;
-    p.VocprocMode = in.VocprocMode ? in.VocprocMode : EPI_VSS_IVOCPROC_VOCPROC_MODE_EC_INT_MIXING;
+    p.TxTopologyId = in.TxTopologyId ? in.TxTopologyId : kActiveAudioSocProfile.voiceVocprocTopoNone;
+    p.RxTopologyId = in.RxTopologyId ? in.RxTopologyId : kActiveAudioSocProfile.voiceVocprocTopoNone;
+    p.ProfileId = in.ProfileId ? in.ProfileId : kActiveAudioSocProfile.voiceNetworkIdDefault;
+    p.VocprocMode = in.VocprocMode ? in.VocprocMode : kActiveAudioSocProfile.voiceVocprocModeEcIntMixing;
     if ((in.Flags & EPIAV_FLAG_SKIP_EC_REF) || in.EcRefPortId == 0 || in.EcRefPortId == 0xFFFFFFFFu) {
-        p.EcRefPortId = EPI_VSS_IVOCPROC_PORT_ID_NONE;
+        p.EcRefPortId = kActiveAudioSocProfile.voiceEcRefPortNone;
     } else {
         p.EcRefPortId = static_cast<UINT16>(in.EcRefPortId);
     }
-    p.TxPortId = in.TxPortId ? static_cast<UINT16>(in.TxPortId) : EPI_SPACEWAR_MIC_PORT;
-    p.RxPortId = in.RxPortId ? static_cast<UINT16>(in.RxPortId) : EPI_SPACEWAR_SPK_PORT;
+    p.TxPortId = in.TxPortId ? static_cast<UINT16>(in.TxPortId) : kActiveAudioSocProfile.voiceTxPortId;
+    p.RxPortId = in.RxPortId ? static_cast<UINT16>(in.RxPortId) : kActiveAudioSocProfile.voiceRxPortId;
     p.RxFmtBits = (in.Flags & EPIAV_FLAG_RX_FMT_16BIT) ? 16u : 32u;
     return p;
 }
@@ -505,7 +505,7 @@ NTSTATUS VoiceController::StartRxPort()
     if (st != EPI_APR_OK) return STATUS_IO_DEVICE_ERROR;
 
     rxPortStarted_ = true;
-    st = EpiAfePortStart(&hub_->Apr(), EPI_SPACEWAR_SPK_PORT);
+    st = EpiAfePortStart(&hub_->Apr(), kActiveAudioSocProfile.spkMi2sPortId);
     RecordApr(EPIAV_STEP_AFE_RX, EPI_AFE_PORT_CMD_DEVICE_START, st);
     if (st != EPI_APR_OK) return STATUS_IO_DEVICE_ERROR;
     delay_.SleepMs(kVoiceClockSettleMs);
@@ -567,12 +567,12 @@ NTSTATUS VoiceController::StartTxCodecAndPort()
     RecordApr(EPIAV_STEP_LPASS_POWER, EPI_AFE_CMD_LPASS_HW_VOTE, ast);
     if (ast != EPI_APR_OK) return STATUS_IO_DEVICE_ERROR;
 
-    ast = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_MCLK, EPI_SPACEWAR_MIC_CLK_HZ);
+    ast = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_MCLK, kActiveAudioSocProfile.micClkHz);
     txMclkOn_ = VoiceMayHaveRun(ast);
     RecordApr(EPIAV_STEP_LPASS_POWER, EPI_AFE_SVC_CMD_SET_PARAM, ast);
     if (ast != EPI_APR_OK) return STATUS_IO_DEVICE_ERROR;
 
-    ast = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_NPL_MCLK, EPI_SPACEWAR_MIC_CLK_HZ);
+    ast = EpiAfeSetClock(apr, EPI_AFE_CLK_TX_CORE_NPL_MCLK, kActiveAudioSocProfile.micClkHz);
     txNplOn_ = VoiceMayHaveRun(ast);
     RecordApr(EPIAV_STEP_LPASS_POWER, EPI_AFE_SVC_CMD_SET_PARAM, ast);
     if (ast != EPI_APR_OK) return STATUS_IO_DEVICE_ERROR;
@@ -643,11 +643,11 @@ NTSTATUS VoiceController::StartTxCodecAndPort()
     }
 
     const EPI_PCM_FORMAT txFmt = {48000, 2, 16};
-    ast = EpiAfeConfigCodecDma(apr, EPI_SPACEWAR_MIC_PORT, &txFmt, EPI_SPACEWAR_MIC_MASK_STEREO);
+    ast = EpiAfeConfigCodecDma(apr, kActiveAudioSocProfile.boleroTxDmaPortId, &txFmt, kActiveAudioSocProfile.micMaskStereo);
     RecordApr(EPIAV_STEP_AFE_TX, EPI_AFE_PORT_CMD_SET_PARAM_V2, ast);
     if (ast != EPI_APR_OK) return STATUS_IO_DEVICE_ERROR;
 
-    ast = EpiAfePortStart(apr, EPI_SPACEWAR_MIC_PORT);
+    ast = EpiAfePortStart(apr, kActiveAudioSocProfile.boleroTxDmaPortId);
     txPortStarted_ = VoiceMayHaveRun(ast);
     RecordApr(EPIAV_STEP_AFE_TX, EPI_AFE_PORT_CMD_DEVICE_START, ast);
     if (ast != EPI_APR_OK) return STATUS_IO_DEVICE_ERROR;
@@ -1123,7 +1123,7 @@ void VoiceController::StopTxCodecAndPort()
 {
     if (txPortStarted_) {
         EPI_PKT_AFE_PORT pkt;
-        (void)hub_->Command(this, &pkt, EpiAfeBuildPortCmd(&pkt, sizeof(pkt), EPI_SPACEWAR_MIC_PORT,
+        (void)hub_->Command(this, &pkt, EpiAfeBuildPortCmd(&pkt, sizeof(pkt), kActiveAudioSocProfile.boleroTxDmaPortId,
                                                            EPI_AFE_PORT_CMD_DEVICE_STOP), &slowAfeDsp_);
     }
     txPortStarted_ = false;
@@ -1166,11 +1166,11 @@ void VoiceController::StopRxPortAndPower()
 
     if (rxPortStarted_) {
         EPI_PKT_AFE_PORT pkt;
-        (void)hub_->Command(this, &pkt, EpiAfeBuildPortCmd(&pkt, sizeof(pkt), EPI_SPACEWAR_SPK_PORT,
+        (void)hub_->Command(this, &pkt, EpiAfeBuildPortCmd(&pkt, sizeof(pkt), kActiveAudioSocProfile.spkMi2sPortId,
                                                            EPI_AFE_PORT_CMD_DEVICE_STOP), &slowAfeDsp_);
     }
     if (rxConfigured_) {
-        (void)hub_->Command(this, &clk, EpiAfeBuildClockSet(&clk, sizeof(clk), EPI_AFE_CLK_PRI_MI2S_IBIT, 0), &slowAfeDsp_);
+        (void)hub_->Command(this, &clk, EpiAfeBuildClockSet(&clk, sizeof(clk), kActiveAudioSocProfile.spkMi2sClkId, 0), &slowAfeDsp_);
     }
     rxPortStarted_ = rxConfigured_ = false;
 }

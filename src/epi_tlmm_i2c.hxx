@@ -22,8 +22,8 @@
 namespace epi {
 namespace audio {
 
-constexpr uint32_t kPinTfaSda = 8;
-constexpr uint32_t kPinTfaScl = 9;
+constexpr uint32_t kPinTfaSda = kActiveAudioSocProfile.tfaI2cSdaGpio;
+constexpr uint32_t kPinTfaScl = kActiveAudioSocProfile.tfaI2cSclGpio;
 
 // GPIO function, pull-up, 2 mA. The output enable is added while a line is low.
 constexpr uint32_t kI2cReleasedCtl = TlmmCtl(kTlmmFuncGpio, TlmmPull::Up, 2, false);

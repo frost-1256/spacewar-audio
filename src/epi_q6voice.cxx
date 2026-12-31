@@ -88,15 +88,17 @@ EPI_APR_STATUS VoiceCreateCmd(EpiQ6Apr* Apr, void* Pkt, UINT32 Size, UINT16* Out
 
 const char* EpiVoiceSessionName(UINT32 SessionId)
 {
-    if (SessionId == EPI_VOICE_SESSION_MMODE1) return EPI_VOICE_NAME_MMODE1;
-    if (SessionId == EPI_VOICE_SESSION_MMODE2) return EPI_VOICE_NAME_MMODE2;
+    const auto& soc = epi::audio::kActiveAudioSocProfile;
+    if (SessionId == EPI_VOICE_SESSION_MMODE1) return soc.voiceMmode1Name;
+    if (SessionId == EPI_VOICE_SESSION_MMODE2) return soc.voiceMmode2Name;
     return nullptr;
 }
 
 UINT16 EpiVoiceSessionPort(UINT32 SessionId)
 {
-    if (SessionId == EPI_VOICE_SESSION_MMODE1) return EPI_VOICE_PORT_MMODE1;
-    if (SessionId == EPI_VOICE_SESSION_MMODE2) return EPI_VOICE_PORT_MMODE2;
+    const auto& soc = epi::audio::kActiveAudioSocProfile;
+    if (SessionId == EPI_VOICE_SESSION_MMODE1) return soc.voiceMmode1Port;
+    if (SessionId == EPI_VOICE_SESSION_MMODE2) return soc.voiceMmode2Port;
     return 0;
 }
 

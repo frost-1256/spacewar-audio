@@ -20,6 +20,7 @@
 #include <windows.h>
 #endif
 #include <stddef.h>
+#include "audio_soc_profile.hxx"
 
 // ---------------------------------------------------------------------------------------------------------------
 // APR framing

@@ -15,15 +15,16 @@
 // Pure integer C++17, header-only, 100% host-testable.
 #pragma once
 #include <stdint.h>
+#include "audio_soc_profile.hxx"
 #include "epii2c_client.hxx"
 
 namespace epi {
 namespace audio {
 
-constexpr uint32_t kFsa4480BusId = 0;               // QUP0 SE1 (0x00984000), GPIO4/5
-constexpr uint8_t  kFsa4480Addr = 0x42;             // 7-bit I2C address
-constexpr uint32_t kFsa4480SpeedKhz = 400;
-constexpr uint8_t  kFsa4480ExpectedId = 0xF1;       // spacewar silicon DEVICE_ID
+constexpr uint32_t kFsa4480BusId = kActiveAudioSocProfile.fsa4480BusId;           // QUP0 SE1 (0x00984000), GPIO4/5
+constexpr uint8_t  kFsa4480Addr = kActiveAudioSocProfile.fsa4480Addr;             // 7-bit I2C address
+constexpr uint32_t kFsa4480SpeedKhz = kActiveAudioSocProfile.fsa4480SpeedKhz;
+constexpr uint8_t  kFsa4480ExpectedId = kActiveAudioSocProfile.fsa4480ExpectedId; // spacewar silicon DEVICE_ID
 constexpr uint32_t kFsaBreakBeforeMakeMs = 1;       // mandatory >= 1 ms open window
 constexpr uint32_t kFsaRegDumpCount = 32;           // 0x00..0x1F
 

@@ -32,11 +32,11 @@ constexpr uint32_t kLpiSwrRxSlew = 0x1500;
 static_assert((kLpiSwrRxSlewMask & kLpiSwrTxSlewMask) == 0, "RX slew must never overwrite TX slew bits [7:0]");
 
 // SoundWire RX slave IDs (spacewar.dts:23025, 23037).
-constexpr uint32_t kWcdRxIdLow = 0x01170224;                    // wcd938x-rx-slave
-constexpr uint32_t kWcdRxIdHigh = 0x000D;
-constexpr uint32_t kHapticsSwrIdLow = 0xF0170220;               // pm8350b-swr-haptics: MUST be ignored
-constexpr uint32_t kHapticsSwrIdHigh = 0x0001;
-constexpr uint8_t  kHapticsSwrPort = 6;                         // port 6 belongs to haptics: NEVER enable
+constexpr uint32_t kWcdRxIdLow = kActiveAudioSocProfile.wcdRxSwrIdLow;        // wcd938x-rx-slave
+constexpr uint32_t kWcdRxIdHigh = kActiveAudioSocProfile.wcdRxSwrIdHigh;
+constexpr uint32_t kHapticsSwrIdLow = kActiveAudioSocProfile.hapticsSwrIdLow; // pm8350b-swr-haptics: MUST be ignored
+constexpr uint32_t kHapticsSwrIdHigh = kActiveAudioSocProfile.hapticsSwrIdHigh;
+constexpr uint8_t  kHapticsSwrPort = kActiveAudioSocProfile.hapticsSwrPort;   // port 6 belongs to haptics: NEVER enable
 
 // RX SoundWire data ports (spacewar.dts:23021, 23143):
 //   Port 1: HPHL (0x09) + HPHR (0x0A), mask 0x03
