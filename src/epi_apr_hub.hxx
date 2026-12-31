@@ -48,8 +48,9 @@ struct AprHubStats {
 
 class AprHub {
 public:
-    // Session 1 = Speakers (0x1000), Session 2 = Mic (0xB037/0xB039), Session 3 = Headphones (0xB030).
-    static constexpr UINT32 kSessions = 3;
+    // Session 1 = Speakers (0x1000), Session 2 = Mic (0xB037/0xB039), Session 3 = Headphones (0xB030),
+    // Session 4 = Voice AFE (PRIMARY_MI2S_RX 0x1000 + TX_CDC_DMA_TX_3 0xB037, no ASM stream).
+    static constexpr UINT32 kSessions = 4;
 
     void Init();
 

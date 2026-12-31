@@ -40,6 +40,7 @@
 #define EPI_GLINK_XPORT_SMEM        "SMEM"
 #define EPI_GLINK_EDGE_LPASS        "lpass"
 #define EPI_GLINK_CHANNEL_APR       "apr_audio_svc"
+#define EPI_GLINK_CHANNEL_APR_VOICE "apr_voice_svc"
 
 typedef INT32 GLINK_STATUS;                 // 0 on success, negative on failure
 #define GLINK_STATUS_SUCCESS            0

@@ -46,16 +46,16 @@ echo [1/5] compile
  /Fo"%OBJ%\\" /Fd"%OBJ%\EpiAudio_cl.pdb" ^
  "%SRC%driver.cxx" "%SRC%wave.cxx" "%SRC%topology.cxx" ^
  "%AUDIO%\epi_audio_device.cxx" "%AUDIO%\epi_audio_engine.cxx" "%AUDIO%\epi_capture_engine.cxx" "%AUDIO%\epi_stream_client.cxx" ^
- "%AUDIO%\epi_speaker_hw.cxx" "%AUDIO%\epi_mic_hw.cxx" "%AUDIO%\epi_headset_hw.cxx" "%AUDIO%\epi_apr_hub.cxx" ^
- "%AUDIO%\epi_glink.cxx" "%AUDIO%\epi_q6apr.cxx" "%AUDIO%\epi_tfa9873.cxx" || exit /b 1
+ "%AUDIO%\epi_speaker_hw.cxx" "%AUDIO%\epi_mic_hw.cxx" "%AUDIO%\epi_headset_hw.cxx" "%AUDIO%\epi_voice_hw.cxx" "%AUDIO%\epi_apr_hub.cxx" ^
+ "%AUDIO%\epi_glink.cxx" "%AUDIO%\epi_q6apr.cxx" "%AUDIO%\epi_q6voice.cxx" "%AUDIO%\epi_tfa9873.cxx" || exit /b 1
 
 echo [2/5] link
 "%BIN%\link.exe" /NOLOGO /WX /MACHINE:ARM64 /DRIVER /SUBSYSTEM:NATIVE,10.00 /VERSION:10.0 /OSVERSION:10.0 /ENTRY:DriverEntry ^
  /INTEGRITYCHECK /NODEFAULTLIB /INCREMENTAL:NO /OPT:REF /OPT:ICF /DYNAMICBASE /NXCOMPAT /RELEASE /DEBUG ^
  /PDB:"%OUT%\EpiAudio.pdb" /OUT:"%PKG%\EpiAudio.sys" /LIBPATH:"%KIT%\Lib\%VER%\km\arm64" ^
  "%OBJ%\driver.obj" "%OBJ%\wave.obj" "%OBJ%\topology.obj" "%OBJ%\epi_audio_device.obj" "%OBJ%\epi_audio_engine.obj" ^
- "%OBJ%\epi_capture_engine.obj" "%OBJ%\epi_stream_client.obj" "%OBJ%\epi_speaker_hw.obj" "%OBJ%\epi_mic_hw.obj" "%OBJ%\epi_headset_hw.obj" ^
- "%OBJ%\epi_apr_hub.obj" "%OBJ%\epi_glink.obj" "%OBJ%\epi_q6apr.obj" "%OBJ%\epi_tfa9873.obj" ^
+ "%OBJ%\epi_capture_engine.obj" "%OBJ%\epi_stream_client.obj" "%OBJ%\epi_speaker_hw.obj" "%OBJ%\epi_mic_hw.obj" "%OBJ%\epi_headset_hw.obj" "%OBJ%\epi_voice_hw.obj" ^
+ "%OBJ%\epi_apr_hub.obj" "%OBJ%\epi_glink.obj" "%OBJ%\epi_q6apr.obj" "%OBJ%\epi_q6voice.obj" "%OBJ%\epi_tfa9873.obj" ^
  portcls.lib stdunk.lib ntoskrnl.lib hal.lib wdmsec.lib "%KIT%\Lib\%VER%\um\arm64\arm64rt.lib" BufferOverflowFastFailK.lib || exit /b 1
 
 echo [3/5] sign EpiAudio.sys, check EpiAudio.inf

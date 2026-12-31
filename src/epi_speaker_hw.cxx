@@ -190,8 +190,10 @@ void SpeakerHw::ResetAmps()
     delay_.SleepMs(kTfaResetSettleMs);
 }
 
-// Both amplifiers get the same profile, unlike TfaPair, which leaves the bottom one off
-// in receiver mode. The port sends zeros until the stream runs.
+// Speaker powers both amplifiers (0x34 top + 0x35 bottom). Receiver powers only the top
+// earpiece amplifier (0x34, slot 0) and leaves the bottom speaker amplifier (0x35, slot 1)
+// in Powerdown, matching TfaPair and mixer_paths_yupikqrd.xml (TFA_CHIP_SELECTOR = 1).
+// The port sends zeros until the stream runs.
 HwStatus SpeakerHw::StartAmps(bool receiver, const volatile LONG* abort)
 {
     amps_.Attach(&bus_);
@@ -211,15 +213,21 @@ HwStatus SpeakerHw::StartAmps(bool receiver, const volatile LONG* abort)
     diag_.Step = HwStep::AmpConfigure;
     for (UINT32 i = 0; i < 2; ++i) {
         if (Load(abort)) return HwStatus::Aborted;
+        const bool off = receiver && i != 0;
         ampTouched_[i] = true;
-        if ((diag_.Code = static_cast<INT32>(amps[i]->ColdConfigure(profile))) != 0) return HwStatus::AmpFailed;
+        if ((diag_.Code = static_cast<INT32>(amps[i]->ColdConfigure(off ? TfaProfile::Powerdown : profile))) != 0)
+            return HwStatus::AmpFailed;
     }
     diag_.Step = HwStep::AmpClocks;
-    for (TfaAmp* amp : amps)
-        if ((diag_.Code = static_cast<INT32>(amp->PowerUpClocks())) != 0) return HwStatus::AmpFailed;
+    for (UINT32 i = 0; i < 2; ++i) {
+        if (receiver && i != 0) continue;
+        if ((diag_.Code = static_cast<INT32>(amps[i]->PowerUpClocks())) != 0) return HwStatus::AmpFailed;
+    }
     diag_.Step = HwStep::AmpEnable;
-    for (TfaAmp* amp : amps)
-        if ((diag_.Code = static_cast<INT32>(amp->EnableOutput())) != 0) return HwStatus::AmpFailed;
+    for (UINT32 i = 0; i < 2; ++i) {
+        if (receiver && i != 0) continue;
+        if ((diag_.Code = static_cast<INT32>(amps[i]->EnableOutput())) != 0) return HwStatus::AmpFailed;
+    }
     return HwStatus::Ok;
 }
 

@@ -6,6 +6,8 @@
 // codec are used only while a stream runs, and for the fade-out behind a playback.
 #include <initguid.h>
 #include "epi_audio_driver.hxx"
+#include <wdmsec.h>
+#include "epi_audio_voice_ioctl.h"
 
 using namespace epi::audio;
 
@@ -23,9 +25,24 @@ constexpr UINT32 kPreviousDeviceMs = 2000;
 constexpr UINT32 kUnloadRetryMs = 1000;
 
 PDRIVER_UNLOAD g_PortClsUnload;
+PDRIVER_DISPATCH g_PortClsCreate;
+PDRIVER_DISPATCH g_PortClsClose;
+PDRIVER_DISPATCH g_PortClsDeviceControl;
+PDEVICE_OBJECT g_VoiceDevice;
 UNICODE_STRING g_ServiceKey;                // null-terminated copy
+KSPIN_LOCK g_AdapterLock;
 Adapter* volatile g_Adapter;                // no reference: the destructor clears it
 AudioCore* volatile g_Orphan;               // GLINK never confirmed its close
+
+Adapter* AcquireCurrentAdapter()
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_AdapterLock, &irql);
+    Adapter* adapter = g_Adapter;
+    if (adapter) adapter->AddRef();
+    KeReleaseSpinLock(&g_AdapterLock, irql);
+    return adapter;
+}
 
 void SleepMs(UINT32 ms) { KernelDelay().SleepMs(ms); }
 
@@ -324,7 +341,12 @@ NTSTATUS Adapter::Create(PDEVICE_OBJECT owner, Adapter** out)
                          {ReadHeadphonesConfig, WriteHeadphonesStatus}, {ReadHeadsetMicConfig, WriteHeadsetMicStatus});
     adapter->core_->SetHeadsetEnabled(ReadHeadsetEnable());
     // Two devices would fight over the same pins.
-    if (InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(&g_Adapter), adapter, nullptr)) {
+    KIRQL irql;
+    KeAcquireSpinLock(&g_AdapterLock, &irql);
+    const bool busy = g_Adapter != nullptr;
+    if (!busy) g_Adapter = adapter;
+    KeReleaseSpinLock(&g_AdapterLock, irql);
+    if (busy) {
         adapter->Release();
         return STATUS_DEVICE_BUSY;
     }
@@ -342,7 +364,10 @@ Adapter::~Adapter()
         if (NT_SUCCESS(core_->Release())) delete core_;
         else g_Orphan = core_;
     }
-    (void)InterlockedCompareExchangePointer(reinterpret_cast<PVOID volatile*>(&g_Adapter), nullptr, this);
+    KIRQL irql;
+    KeAcquireSpinLock(&g_AdapterLock, &irql);
+    if (g_Adapter == this) g_Adapter = nullptr;
+    KeReleaseSpinLock(&g_AdapterLock, irql);
 }
 
 bool Adapter::IsJackConnected(Endpoint endpoint) const
@@ -515,21 +540,175 @@ static NTSTATUS StartDevice(PDEVICE_OBJECT DeviceObject, PIRP Irp, PRESOURCELIST
     return status;
 }
 
+static NTSTATUS CompleteIrp(PIRP Irp, NTSTATUS Status, ULONG_PTR Information = 0)
+{
+    Irp->IoStatus.Status = Status;
+    Irp->IoStatus.Information = Information;
+    IoCompleteRequest(Irp, IO_NO_INCREMENT);
+    return Status;
+}
+
+static NTSTATUS HandleVoiceIoctl(PIRP Irp)
+{
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return CompleteIrp(Irp, STATUS_INVALID_DEVICE_STATE);
+    const PIO_STACK_LOCATION sp = IoGetCurrentIrpStackLocation(Irp);
+    const ULONG code = sp->Parameters.DeviceIoControl.IoControlCode;
+    const ULONG inLen = sp->Parameters.DeviceIoControl.InputBufferLength;
+    const ULONG outLen = sp->Parameters.DeviceIoControl.OutputBufferLength;
+    void* buf = Irp->AssociatedIrp.SystemBuffer;
+
+    Adapter* adapter = AcquireCurrentAdapter();
+    if (!adapter) return CompleteIrp(Irp, STATUS_DEVICE_NOT_READY);
+
+    NTSTATUS status = STATUS_INVALID_DEVICE_REQUEST;
+    ULONG_PTR info = 0;
+    VoiceController& voice = adapter->Core().Voice();
+
+    switch (code) {
+    case IOCTL_EPIAUDIO_VOICE_PROBE: {
+        if (outLen < sizeof(EPIAUDIO_VOICE_PROBE_RESULT) || !buf) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        UINT32 sessionId = EPIAV_SESSION_MMODE1;
+        if (inLen == sizeof(EPIAUDIO_VOICE_PROBE_INPUT)) {
+            sessionId = static_cast<const EPIAUDIO_VOICE_PROBE_INPUT*>(buf)->SessionId;
+        } else if (inLen != 0) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        EPIAUDIO_VOICE_PROBE_RESULT result = {};
+        status = voice.Probe(sessionId, &result);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(buf, &result, sizeof(result));
+            info = sizeof(result);
+        }
+        break;
+    }
+    case IOCTL_EPIAUDIO_VOICE_START: {
+        if ((inLen != EPIAV_START_INPUT_BASE_SIZE && inLen != sizeof(EPIAUDIO_VOICE_START_INPUT)) || !buf) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (outLen < sizeof(EPIAUDIO_VOICE_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        EPIAUDIO_VOICE_START_INPUT input = {};
+        RtlCopyMemory(&input, buf, inLen);
+        EPIAUDIO_VOICE_STATUS snap = {};
+        status = voice.Start(input, &snap);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(buf, &snap, sizeof(snap));
+            info = sizeof(snap);
+        }
+        break;
+    }
+    case IOCTL_EPIAUDIO_VOICE_CVP_PROBE: {
+        if ((inLen != 0 && inLen != EPIAV_START_INPUT_BASE_SIZE && inLen != sizeof(EPIAUDIO_VOICE_START_INPUT)) || !buf) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (outLen < sizeof(EPIAUDIO_VOICE_CVP_PROBE_RESULT)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        EPIAUDIO_VOICE_START_INPUT input = {};
+        if (inLen) RtlCopyMemory(&input, buf, inLen);
+        EPIAUDIO_VOICE_CVP_PROBE_RESULT result = {};
+        status = voice.CvpProbe(input, &result);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(buf, &result, sizeof(result));
+            info = sizeof(result);
+        }
+        break;
+    }
+    case IOCTL_EPIAUDIO_VOICE_UPDATE: {
+        if (inLen != sizeof(EPIAUDIO_VOICE_UPDATE_INPUT) || !buf) {
+            status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (outLen < sizeof(EPIAUDIO_VOICE_STATUS)) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        const EPIAUDIO_VOICE_UPDATE_INPUT input = *static_cast<const EPIAUDIO_VOICE_UPDATE_INPUT*>(buf);
+        EPIAUDIO_VOICE_STATUS snap = {};
+        status = voice.Update(input, &snap);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(buf, &snap, sizeof(snap));
+            info = sizeof(snap);
+        }
+        break;
+    }
+    case IOCTL_EPIAUDIO_VOICE_STOP: {
+        if (outLen < sizeof(EPIAUDIO_VOICE_STATUS) || !buf) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        EPIAUDIO_VOICE_STATUS snap = {};
+        status = voice.Stop(&snap);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(buf, &snap, sizeof(snap));
+            info = sizeof(snap);
+        }
+        break;
+    }
+    case IOCTL_EPIAUDIO_VOICE_STATUS: {
+        if (outLen < sizeof(EPIAUDIO_VOICE_STATUS) || !buf) {
+            status = STATUS_BUFFER_TOO_SMALL;
+            break;
+        }
+        EPIAUDIO_VOICE_STATUS snap = {};
+        status = voice.GetStatus(&snap);
+        if (NT_SUCCESS(status)) {
+            RtlCopyMemory(buf, &snap, sizeof(snap));
+            info = sizeof(snap);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+
+    adapter->Release();
+    return CompleteIrp(Irp, status, info);
+}
+
+static NTSTATUS DispatchCreate(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    if (DeviceObject == g_VoiceDevice) return CompleteIrp(Irp, STATUS_SUCCESS);
+    return g_PortClsCreate ? g_PortClsCreate(DeviceObject, Irp) : CompleteIrp(Irp, STATUS_INVALID_DEVICE_REQUEST);
+}
+
+static NTSTATUS DispatchClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    if (DeviceObject == g_VoiceDevice) return CompleteIrp(Irp, STATUS_SUCCESS);
+    return g_PortClsClose ? g_PortClsClose(DeviceObject, Irp) : CompleteIrp(Irp, STATUS_INVALID_DEVICE_REQUEST);
+}
+
+static NTSTATUS DispatchDeviceControl(PDEVICE_OBJECT DeviceObject, PIRP Irp)
+{
+    if (DeviceObject == g_VoiceDevice) return HandleVoiceIoctl(Irp);
+    return g_PortClsDeviceControl ? g_PortClsDeviceControl(DeviceObject, Irp) : CompleteIrp(Irp, STATUS_INVALID_DEVICE_REQUEST);
+}
+
 static NTSTATUS DispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
+    if (DeviceObject == g_VoiceDevice) return CompleteIrp(Irp, STATUS_NOT_SUPPORTED);
     const UCHAR minor = IoGetCurrentIrpStackLocation(Irp)->MinorFunction;
     if (minor == IRP_MN_REMOVE_DEVICE || minor == IRP_MN_SURPRISE_REMOVAL || minor == IRP_MN_STOP_DEVICE) {
         // PnP requests of one device come one at a time, and the power registration below
         // holds a reference until it is taken back.
-        Adapter* adapter = g_Adapter;
+        Adapter* adapter = AcquireCurrentAdapter();
         if (adapter && adapter->Owner() == DeviceObject) {
-            adapter->AddRef();
             adapter->Core().SetPower(false);
             (void)PcUnregisterAdapterPowerManagement(DeviceObject);
             const NTSTATUS status = PcDispatchIrp(DeviceObject, Irp);
             adapter->Release();
             return status;
         }
+        if (adapter) adapter->Release();
     }
     return PcDispatchIrp(DeviceObject, Irp);
 }
@@ -538,6 +717,12 @@ static NTSTATUS DispatchPnp(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 // only safe choice.
 static void DriverUnload(PDRIVER_OBJECT DriverObject)
 {
+    if (g_VoiceDevice) {
+        UNICODE_STRING link = RTL_CONSTANT_STRING(EPIAV_SYMLINK_NAME);
+        (void)IoDeleteSymbolicLink(&link);
+        IoDeleteDevice(g_VoiceDevice);
+        g_VoiceDevice = nullptr;
+    }
     while (!ReleaseOrphan()) {
         EpiLog("%s", "unload is waiting for GLINK to confirm the close");
         SleepMs(kUnloadRetryMs);
@@ -549,6 +734,7 @@ static void DriverUnload(PDRIVER_OBJECT DriverObject)
 
 extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
+    KeInitializeSpinLock(&g_AdapterLock);
     const USHORT capacity = RegistryPath->Length + sizeof(WCHAR);
     g_ServiceKey.Buffer = static_cast<PWCH>(ExAllocatePool2(POOL_FLAG_NON_PAGED, capacity, EPIAUDIO_TAG));
     if (!g_ServiceKey.Buffer) return STATUS_INSUFFICIENT_RESOURCES;
@@ -561,6 +747,32 @@ extern "C" NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING Reg
         g_ServiceKey.Buffer = nullptr;
         return status;
     }
+
+    // Create Admin/SYSTEM-only control device for Stage 3C voice IOCTLs without disturbing PortCls IRPs.
+    UNICODE_STRING devName = RTL_CONSTANT_STRING(EPIAV_DEVICE_NAME);
+    UNICODE_STRING linkName = RTL_CONSTANT_STRING(EPIAV_SYMLINK_NAME);
+    const NTSTATUS ctlStatus = IoCreateDeviceSecure(DriverObject, 0, &devName, EPIAV_DEVICE_TYPE,
+                                                    FILE_DEVICE_SECURE_OPEN, FALSE,
+                                                    &SDDL_DEVOBJ_SYS_ALL_ADM_ALL, nullptr, &g_VoiceDevice);
+    if (NT_SUCCESS(ctlStatus)) {
+        if (!NT_SUCCESS(IoCreateSymbolicLink(&linkName, &devName))) {
+            IoDeleteDevice(g_VoiceDevice);
+            g_VoiceDevice = nullptr;
+            EpiLog("%s", "voice control symlink failed; continuing without voice IOCTL");
+        } else {
+            g_VoiceDevice->Flags &= ~DO_DEVICE_INITIALIZING;
+        }
+    } else {
+        g_VoiceDevice = nullptr;
+        EpiLog("voice control device failed 0x%08X; continuing without voice IOCTL", static_cast<UINT32>(ctlStatus));
+    }
+
+    g_PortClsCreate = DriverObject->MajorFunction[IRP_MJ_CREATE];
+    g_PortClsClose = DriverObject->MajorFunction[IRP_MJ_CLOSE];
+    g_PortClsDeviceControl = DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL];
+    DriverObject->MajorFunction[IRP_MJ_CREATE] = DispatchCreate;
+    DriverObject->MajorFunction[IRP_MJ_CLOSE] = DispatchClose;
+    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = DispatchDeviceControl;
     DriverObject->MajorFunction[IRP_MJ_PNP] = DispatchPnp;
     g_PortClsUnload = DriverObject->DriverUnload;
     DriverObject->DriverUnload = DriverUnload;

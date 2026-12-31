@@ -15,7 +15,7 @@ constexpr UINT32 kHubTeardownSlowMs = 200;
 constexpr UINT32 kHubIntents = 16;
 constexpr UINT32 kHubIntentBytes = 4096;
 
-LONG HubLoad(const volatile LONG* value) { return InterlockedCompareExchange(const_cast<volatile LONG*>(value), 0, 0); }
+LONG HubLoad(const volatile LONG* value) { return value ? InterlockedCompareExchange(const_cast<volatile LONG*>(value), 0, 0) : 0; }
 
 LARGE_INTEGER HubMs(UINT32 ms)
 {
@@ -108,7 +108,7 @@ bool AprHub::EnterGate(const volatile LONG* abort)
     for (;;) {
         LARGE_INTEGER due = HubMs(kHubSliceMs);
         if (KeWaitForSingleObject(&gate_, Executive, KernelMode, FALSE, abort ? &due : nullptr) == STATUS_SUCCESS) return true;
-        if (HubLoad(abort)) return false;
+        if (abort && HubLoad(abort)) return false;
     }
 }
 
@@ -184,7 +184,7 @@ NTSTATUS AprHub::Acquire(AprUser* user, UINT8 session, const volatile LONG* abor
     // The reference keeps the client running. Without the gate, so that others can leave.
     result->Step = AprStep::Connect;
     for (UINT32 waited = 0;; waited += kHubSliceMs) {
-        if (HubLoad(abort)) return result->Code = STATUS_CANCELLED;
+        if (abort && HubLoad(abort)) return result->Code = STATUS_CANCELLED;
         const NTSTATUS status = client_.WaitConnected(kHubSliceMs);
         if (NT_SUCCESS(status) && Join(user)) break;
         if (waited >= kHubConnectMs) return result->Code = NT_SUCCESS(status) ? STATUS_IO_TIMEOUT : status;

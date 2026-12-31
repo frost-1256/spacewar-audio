@@ -79,6 +79,8 @@ static BOOLEAN ExDeleteTimer(PEX_TIMER t, BOOLEAN, BOOLEAN, void*)
 #include "../src/epi_speaker_hw.cxx"
 #include "../src/epi_mic_hw.cxx"
 #include "../src/epi_headset_hw.cxx"
+#include "../src/epi_q6voice.cxx"
+#include "../src/epi_voice_hw.cxx"
 #include "../src/epi_audio_device.cxx"
 
 static bool Near(double a, double b, double tolerance) { return std::fabs(a - b) <= tolerance; }
@@ -1042,8 +1044,16 @@ static void Lifecycle(UINT32 bits, UINT32 frames, bool receiver)
 
     r.E().SetState(StreamState::Run);
     CHECK(r.Until([&] { return r.Periods() > 0; }));
-    CHECK(r.P.AmpSeen == 3 && r.P.AmpOnAt == 4);            // after the port start, before the stream is opened
-    CHECK(((r.P.I2c.Top.Regs[0] & 0x10) != 0) == !receiver && ((r.P.I2c.Bottom.Regs[0] & 0x10) != 0) == !receiver);
+    CHECK(r.P.AmpSeen == (receiver ? 1 : 3) && r.P.AmpOnAt == 4); // after the port start, before the stream is opened
+    if (receiver) {
+        // Receiver (handset): top earpiece (0x34) active without boost, bottom speaker (0x35) stays in Powerdown.
+        CHECK((r.P.I2c.Top.Regs[0] & 0x19) == 0x08);        // DCA=0, AMPE=1, PWDN=0
+        CHECK((r.P.I2c.Bottom.Regs[0] & 0x19) == 0x01);     // DCA=0, AMPE=0, PWDN=1
+    } else {
+        // Speaker: both amplifiers active with boost enabled.
+        CHECK((r.P.I2c.Top.Regs[0] & 0x19) == 0x18);        // DCA=1, AMPE=1, PWDN=0
+        CHECK((r.P.I2c.Bottom.Regs[0] & 0x19) == 0x18);     // DCA=1, AMPE=1, PWDN=0
+    }
     // The position is read at DISPATCH_LEVEL all the time.
     std::atomic<bool> done{false};
     std::atomic<int> backwards{0}, signals{0};
@@ -1101,7 +1111,9 @@ static void Lifecycle(UINT32 bits, UINT32 frames, bool receiver)
     r.D->CloseStream();
     CHECK(r.Reports.size() == 4 && r.Reports[0].first == EngineEvent::Started && r.Reports[1].first == EngineEvent::Stopped);
     CHECK(!r.Faults() && r.D->Diag().Step == HwStep::Running && r.D->Diag().StartMs && !r.D->Diag().SafetyResets);
-    CHECK((r.D->Diag().AmpStatus1[0] & 0xE000) == 0xE000 && (r.D->Diag().AmpStatus0[1] & 0x40));
+    CHECK((r.D->Diag().AmpStatus1[0] & 0xE000) == 0xE000 && (r.D->Diag().AmpStatus0[0] & 0x40));
+    if (receiver) CHECK(r.D->Diag().AmpStatus0[1] == 0 && r.D->Diag().AmpStatus1[1] == 0);
+    else CHECK((r.D->Diag().AmpStatus0[1] & 0x40) && (r.D->Diag().AmpStatus1[1] & 0xE000) == 0xE000);
 }
 static void TestStackLifecycle32() { Lifecycle(32, 960, false); }
 static void TestStackLifecycle16() { Lifecycle(16, 1920, true); }

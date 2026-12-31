@@ -118,6 +118,20 @@ NTSTATUS IoGetDeviceObjectPointer(void*, unsigned long, void**, void**) { return
 NTSTATUS IoGetDeviceInterfaces(const void*, void*, unsigned long, wchar_t**) { return (NTSTATUS)0xC0000034; }
 void* IoBuildSynchronousFsdRequest(unsigned long, void*, void*, unsigned long, void*, void*, void*) { return nullptr; }
 NTSTATUS IofCallDriver(void*, void*) { return (NTSTATUS)0xC0000001; }
+void IofCompleteRequest(void*, char) {}
+static unsigned char g_fakeVoiceDev[512];
+NTSTATUS WdmlibIoCreateDeviceSecure(void*, unsigned long, void*, unsigned long, unsigned long, unsigned char, const void*, const void*, void** out)
+{
+    memset(g_fakeVoiceDev, 0, sizeof(g_fakeVoiceDev));
+    *out = g_fakeVoiceDev;
+    return 0;
+}
+NTSTATUS IoCreateSymbolicLink(void*, void*) { return 0; }
+NTSTATUS IoDeleteSymbolicLink(void*) { return 0; }
+void IoDeleteDevice(void*) {}
+void KeInitializeMutex(void*, unsigned long) {}
+long KeReleaseMutex(void*, unsigned char) { return 0; }
+extern const struct { unsigned short Length, Max; const wchar_t* Buffer; } SDDL_DEVOBJ_SYS_ALL_ADM_ALL = { 0, 0, L"" };
 }
 
 void TestPrint(const char* text) { fputs(text, stdout); fflush(stdout); }

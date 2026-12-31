@@ -243,6 +243,8 @@ void AudioCore::Init(const AudioDeviceHost& speaker, const CaptureDeviceHost& mi
     mic_.Init(mic, &hub_);
     headphones_.Init(headphones, &hub_);
     headsetMic_.Init(headsetMic, &hub_);
+    voice_.Init(&hub_, &voiceInterlock_, {this, OnVoiceEnter, OnVoiceExit});
+    InterlockedExchange(&systemPowerOn_, 1);
     InterlockedExchange(&headphonesConnected_, 0);
     InterlockedExchange(&headsetMicConnected_, 0);
 }
@@ -253,8 +255,10 @@ void AudioCore::SetHeadsetEnabled(bool enabled)
     headsetMic_.SetEnabled(enabled);
 }
 
-void AudioCore::SetPower(bool on)
+void AudioCore::ApplyEffectivePower()
 {
+    const bool on = InterlockedCompareExchange(const_cast<volatile LONG*>(&systemPowerOn_), 0, 0) != 0 &&
+                    voiceInterlock_.CanStartWasapi();
     speaker_.RequestPower(on);
     mic_.RequestPower(on);
     headphones_.RequestPower(on);
@@ -266,12 +270,37 @@ void AudioCore::SetPower(bool on)
     headsetMic_.WaitPowerOff();
 }
 
+void AudioCore::OnVoiceEnter(void* context)
+{
+    static_cast<AudioCore*>(context)->ApplyEffectivePower();
+}
+
+void AudioCore::OnVoiceExit(void* context)
+{
+    static_cast<AudioCore*>(context)->ApplyEffectivePower();
+}
+
+void AudioCore::SetPower(bool on)
+{
+    InterlockedExchange(&systemPowerOn_, on ? 1 : 0);
+    if (!on) (void)voice_.Stop(nullptr);
+    ApplyEffectivePower();
+}
+
 void AudioCore::CloseStreams()
 {
+    (void)voice_.Stop(nullptr);
     speaker_.CloseStream();
     mic_.CloseStream();
     headphones_.CloseStream();
     headsetMic_.CloseStream();
+}
+
+NTSTATUS AudioCore::Release()
+{
+    const NTSTATUS voiceStatus = voice_.Release();
+    const NTSTATUS hubStatus = hub_.Shutdown();
+    return NT_SUCCESS(voiceStatus) ? hubStatus : voiceStatus;
 }
 
 } // namespace audio

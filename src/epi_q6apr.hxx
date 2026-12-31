@@ -574,6 +574,7 @@ typedef struct _EPI_APR_TXN
     UINT32         RspCap;
     UINT32         RspSize;                 // full payload size, may exceed RspCap
     UINT32         DspStatus;
+    UINT16         RspSrcPort;              // source port of matching reply (CVD session handle on create)
     EPI_APR_STATUS Status;
     EPI_OS_EVENT   Event;
 } EPI_APR_TXN;
@@ -582,6 +583,8 @@ typedef struct _EPI_APR_RESULT
 {
     UINT32 RspSize;                         // payload bytes received; at most RspCap of them were copied
     UINT32 DspStatus;
+    UINT16 SrcPort;                         // source port of the matching response header
+    UINT16 Reserved;
 } EPI_APR_RESULT;
 
 typedef struct _EPI_APR_STATS

@@ -542,11 +542,13 @@ void EpiQ6Apr::OnReceive(const void* Data, size_t Size)
             {
                 if (basic->Opcode != t->CmdOpcode) { Stats.RxUnmatched++; return; }
                 t->DspStatus = basic->Status;
+                t->RspSrcPort = h->SrcPort;
                 if (basic->Status) Complete(t, EPI_APR_DSP_ERROR);
                 else if (!t->RspOpcode) Complete(t, EPI_APR_OK);
             }
             else if (t->RspOpcode && h->Opcode == t->RspOpcode)
             {
+                t->RspSrcPort = h->SrcPort;
                 t->RspSize = msg.PayloadSize;
                 UINT32 n = msg.PayloadSize < t->RspCap ? msg.PayloadSize : t->RspCap;
                 if (n) memcpy(t->Rsp, msg.Payload, n);
@@ -614,6 +616,7 @@ EPI_APR_STATUS EpiQ6Apr::Transact(void* Pkt, UINT32 Size, UINT32 RspOpcode, void
         t->RspCap = RspCap;
         t->RspSize = 0;
         t->DspStatus = 0;
+        t->RspSrcPort = 0;
         t->Status = EPI_APR_TIMEOUT;
         t->Done = FALSE;
         t->InUse = TRUE;
@@ -631,7 +634,7 @@ EPI_APR_STATUS EpiQ6Apr::Transact(void* Pkt, UINT32 Size, UINT32 RspOpcode, void
         if (!sent) status = EPI_APR_SEND_FAILED;
         else Stats.Timeouts++;
     }
-    if (Result) { Result->RspSize = t->RspSize; Result->DspStatus = t->DspStatus; }
+    if (Result) { Result->RspSize = t->RspSize; Result->DspStatus = t->DspStatus; Result->SrcPort = t->RspSrcPort; }
     t->Rsp = nullptr;
     t->InUse = FALSE;
     return status;

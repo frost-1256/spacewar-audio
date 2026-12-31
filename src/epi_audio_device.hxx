@@ -13,6 +13,8 @@
 #include "epi_headset_hw.hxx"
 #include "epi_mic_hw.hxx"
 #include "epi_speaker_hw.hxx"
+#include "epi_voice_hw.hxx"
+#include "epi_voice_interlock.hxx"
 
 namespace epi {
 namespace audio {
@@ -219,6 +221,8 @@ public:
     CaptureDevice& Mic() { return mic_; }
     HeadphonesDevice& Headphones() { return headphones_; }
     HeadsetMicDevice& HeadsetMic() { return headsetMic_; }
+    VoiceController& Voice() { return voice_; }
+    VoiceInterlock& Interlock() { return voiceInterlock_; }
     AprHub& Hub() { return hub_; }
 
     void SetHeadsetEnabled(bool enabled);
@@ -245,14 +249,21 @@ public:
     void CloseStreams();
     // STATUS_DEVICE_BUSY: GLINK still holds pointers into this object, so it must not be
     // freed and the driver must stay loaded. Needs closed streams.
-    NTSTATUS Release() { return hub_.Shutdown(); }
+    NTSTATUS Release();
 
 private:
+    static void OnVoiceEnter(void* context);
+    static void OnVoiceExit(void* context);
+    void ApplyEffectivePower();
+
     AprHub hub_;
+    VoiceInterlock voiceInterlock_;
+    VoiceController voice_;
     AudioDevice speaker_;
     CaptureDevice mic_;
     HeadphonesDevice headphones_;
     HeadsetMicDevice headsetMic_;
+    volatile LONG systemPowerOn_ = 1;           // D0 by default; updated by SetPower()
     volatile LONG headphonesConnected_ = 0;     // initially disconnected (FALSE)
     volatile LONG headsetMicConnected_ = 0;     // initially disconnected (FALSE)
 };

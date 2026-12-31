@@ -10,7 +10,7 @@ Signature   = "$Windows NT$"
 Class       = MEDIA
 ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
 Provider    = %ProviderName%
-DriverVer   = 12/29/2026,1.2.0.0
+DriverVer   = 12/31/2026,1.3.0.6
 CatalogFile = epiaudio.cat
 PnpLockdown = 1
 
@@ -132,7 +132,7 @@ AddReg        = EpiAudio.Service.AddReg
 ; Read before every start of a stream. 0x00010003: REG_DWORD, an existing value is kept. MicAnalogGain and
 ; MicBoostDb (0x00010001) are written by every installation, because 1.1.0.0 left other defaults behind.
 ;   MaxCeilingNegDb     level of a full-scale sample at 100 % volume, in dB below full scale, 0..48
-;   UseReceiverProfile  1: both amplifiers without the boost converter, much quieter
+;   UseReceiverProfile  1: top earpiece (0x34) only, bottom speaker (0x35) stays powered down; no boost converter
 ;   ProtectEnable       0: no speaker protection (high-pass, thermal governor, peak limiter)
 ;   MicAnalogGain       gain of the microphone converters, 0..20 in steps of 1.5 dB. 18: 27 dB
 ;   MicBoostDb          extra software gain for the microphones, 0..30 dB. Raises the noise too
