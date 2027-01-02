@@ -2,14 +2,14 @@
 
 Independent open-source Windows 11 ARM64 **PortCls WaveRT** audio driver for the **Nothing Phone (1)** (`spacewar`, Qualcomm Snapdragon 778G / SM7325), developed from scratch based on reverse engineering and mainline Linux hardware descriptions.
 
-## What Works (`v1.0.0.4` — Verified on Real Silicon)
+## What Works (`v1.3.0.6` — Live-Verified on Windows 11 ARM64 22H2 & 26H2 `26300.10253`)
 
 - **Windows Native Audio Endpoint:** `Speakers (TFA9873 Audio)` (`EpiAudio.sys` + `EpiAudio.inf` + `epiaudio.cat`), binds to `ROOT\EPIAUDIO` (zero DSDT edits required) or future `ACPI\AKAT0002`.
 - **Q6APR over GLINK (replaces incompatible GPR `qcadcm7325`):**
   - Connects to `\Device\GLINK` (`SMEM/lpass/apr_audio_svc`) on stock Nothing `ADSP.HT.5.5-00961-LAHAINA-1`.
-  - Implements `Q6Core`, `Q6AFE` (`PRIMARY_MI2S_RX` `0x1000`, `SD1` GPIO99, 48 kHz `S32_LE` stereo, BCLK 3.072 MHz), `Q6ASM` (`PA | 1<<32` contiguous ring verified on APPS SMMU CB22 Stage-1 bypass with pre-map SMMU guard), and `Q6ADM` (V5 with V8 fallback).
+  - Implements `Q6Core`, `Q6AFE` (`PRIMARY_MI2S_RX` `0x1000`, `SD1` GPIO99, 48 kHz `S32_LE` stereo, BCLK 3.072 MHz), `Q6ASM` (`PA | 1<<32` contiguous ring verified on APPS SMMU CB22 Stage-1 bypass with pre-map SMMU guard), `Q6ADM` (V5 with V8 fallback), and **CVD 2.4 `Q6Voice` VoLTE audio path with top-earpiece receiver support (`v1.3.0.6`)**.
 - **Dual NXP/Goodix TFA9873 Smart Amplifiers:**
-  - Direct 16-bit register driver (`rev 0x0B73`, `0x34` Top/Left slot 0, `0x35` Bottom/Right slot 1, GPIO101 active-HIGH reset, no proprietary DSP firmware required) over open-drain TLMM GPIO8/9 I2C (avoids `qci2c7325` WHEA `0x124`).
+  - Direct 16-bit register driver (`rev 0x0B73`, `0x34` Top/Left slot 0, `0x35` Bottom/Right slot 1, GPIO101 active-HIGH reset, no proprietary DSP firmware required) over **400 kHz hardware `EpiI2c`** (`spacewar-qup`, `v1.1.0.2+`, `~285 µs` avg, avoiding `qci2c7325` WHEA `0x124`).
 - **Windows WaveRT + Topology:**
   - 48 kHz 16-bit & 32-bit stereo PCM, Windows master volume & mute, lazy hardware activation/power-down on `KSSTATE_STOP` and D3 sleep, zero underruns, zero SMMU faults.
 - **3-Stage Pure-Integer Dynamic Speaker Protection DSP (5.6 us / 10 ms period on SM7325):**
@@ -48,9 +48,9 @@ src\probe\build_host_tests.cmd
 - The hardware sequence is the one that `epiaudioprobe.exe` has run on real silicon (`micpower`, `micvote`, `micregs`, `micswr`, `miccodec`,
   `rec [ms] [mono|stereo] [gain] [out.wav] [amicN]`); `micscan` compares the three microphones (see `src/WCD938X_MIC_SPEC.md`). Do not run the probe while a stream is open.
 
-## Planned
+## Implemented (Hardware Validation Pending)
 
-- USB-C analog headset (`FSA4480` + WCD938x RX).
+- USB-C analog headset (`FSA4480` + WCD938x RX, `v1.2.0.0` + host tests).
 
 ## License
 
